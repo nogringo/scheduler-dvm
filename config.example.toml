@@ -1,0 +1,12 @@
+# Copy to config.toml. Environment variables override these values:
+# SCHEDULER_DVM_LISTEN, SCHEDULER_DVM_PUBLIC_URL, SCHEDULER_DVM_DATA_DIR, SCHEDULER_DVM_SECRET_KEY.
+
+listen = "127.0.0.1:7777"
+public_url = "wss://dvm.example.com"
+data_dir = "./data"
+
+# Create it with: scheduler-dvm keygen --out secret.key
+secret_key_file = "./secret.key"
+
+# Set when a reverse proxy in front of the DVM adds X-Forwarded-For.
+trust_proxy_headers = false

@@ -127,6 +127,7 @@ jobs(
   published_at INTEGER,
   last_error   TEXT,
   received_at  INTEGER NOT NULL,
+  notified     TEXT,              -- state whose 7000 is stored (section 4.8)
   UNIQUE(requester, job_id)
 )
 INDEX jobs(state, schedule_at), jobs(requester)
@@ -159,18 +160,20 @@ Time comes from the system clock (UTC). The host must run NTP. A `Clock` trait i
 ### 4.7 Publisher
 
 1. Claim the job: `UPDATE jobs SET state='publishing' WHERE request_id=? AND state='scheduled'`. If no row changed, the job was cancelled in the meantime and nothing is sent.
-2. Send the signed event to every target relay in parallel, through a shared nostr-sdk relay pool. Connections to busy relays stay open, idle ones close.
+2. Send the signed event to every target relay in parallel, through the DVM's own connection pool (tokio-tungstenite): one long-lived connection per target relay, opened on demand and closed after 5 idle minutes. nostr-sdk's pool reports relay answers as opaque errors, and the publisher needs the exact `OK` message to decide whether to retry.
 3. Record every attempt in `deliveries`.
 4. Once every relay has answered its first attempt (or after 10 seconds), set the job to `published` if at least one relay accepted, and publish the 7000 (`accepted by 3/4 relays`).
-5. Keep retrying the relays that did not accept, in the background.
+5. Keep retrying the relays that did not accept, in the background. These retries live in memory: after a restart, the remaining relays of an already published job are not retried.
 
 Relay answers are classified as follows:
 
 | Answer | Outcome |
 |---|---|
-| `OK true`, including `duplicate:` | accepted |
+| `OK true`, or any answer starting with `duplicate:` | accepted |
 | `OK false` with `invalid:`, `blocked:`, `pow:`, `restricted:`, `auth-required:` | rejected, no retry (the DVM cannot authenticate as the event's author) |
-| `OK false` with `rate-limited:` or `error:`, timeout, connection failure | retry |
+| `OK false` with `rate-limited:`, `error:`, an unknown prefix or none, timeout, connection failure | retry |
+
+The pool resolves the relay's hostname itself and connects to the checked address, so a target relay cannot point the DVM at a private network (section 8), even through DNS rebinding.
 
 Retries happen at +10 s, +1 min, +5 min, +30 min and +2 h. A job with no accepting relay once every relay is rejected or out of retries becomes `failed`, with a 7000 that summarizes the reasons.
 
@@ -186,7 +189,11 @@ Statuses sent:
 - `published`: once a relay accepts it.
 - `failed`: when no relay accepts it, or the job is missed.
 - `cancelled`: when a kind 5 cancels it.
-- `error`: for an invalid request, or a cancellation that arrives after publication (`too late: already published`).
+- `error`: for an invalid request, or a cancellation that arrives after publication (`too late: the event was already published`). A request that reuses one of the requester's `job_id`s gets no `error`, since it would land on the existing job's status.
+
+Clients keep the newest 7000 of a job, so each one gets a strictly later `created_at` than the previous one, even when both happen in the same second. This holds across restarts: the first feedback of a job in a process starts from the latest 7000 already stored.
+
+Feedback is queued in memory, so a crash can lose the 7000 of the last state change. The `notified` column records which state already has its 7000 stored. At boot, every job whose `notified` lags behind its `state` gets its feedback again. An `error` is not a state and is not caught up.
 
 ### 4.9 Announcements
 
@@ -270,6 +277,7 @@ Invalid requests never get a state: the relay rejects them before they are saved
 | LMDB save of a 5905 and the SQLite insert | Reconciliation inserts every 5905 that has no row |
 | LMDB deletion (kind 5) and the SQLite cancel | Reconciliation cancels every `scheduled` row whose 5905 is deleted |
 | Claim (`publishing`) and the end of publishing | The job is published again. Relays deduplicate by event id |
+| A state change and the storage of its 7000 | `notified` lags behind `state`, and the 7000 is sent again |
 
 Reconciliation runs before the scheduler starts. A single instance runs per DVM key. Two instances sharing a key are not supported.
 
@@ -301,6 +309,9 @@ Defaults, all editable from the admin except the event size:
 | Events per connection | the library's limiter (60 per minute) |
 | `max_lateness` | 1 hour |
 | `retention` | 30 days |
+| Target relays on private, loopback or link-local addresses | refused (`allow_private_relays = false`) |
+
+Anyone can make the DVM open a connection to a URL of their choice, so private targets are refused twice: a URL naming `localhost` or a private address is rejected on arrival with an `invalid:` answer, and the publisher only connects to the public addresses a hostname resolves to.
 
 Bans by pubkey or IP come from NIP-86. Payment is out of scope for v1. A later version could add a NIP-90 `payment-required` step.
 
@@ -363,20 +374,26 @@ A single crate to start with, split into a workspace only if needed.
 ```
 scheduler-dvm/
   Cargo.toml
+  migrations/        SQLite schema
   src/
     main.rs          CLI: run, check-config, keygen
-    config.rs
-    http/            router, NIP-11, websocket upgrade, NIP-86, NIP-98, admin API, static files
+    app.rs           wiring, boot reconciliation, feedback catch-up, resumed publications
+    config.rs        static configuration
+    settings.rs      runtime settings
+    clock.rs         injectable clock
+    http.rs          router, NIP-11, websocket upgrade (later: NIP-86, NIP-98, admin API, static files)
     relay/           LocalRelay setup, write policy, query policy, NotifyingDb
-    intake/          public relay subscriptions, cursors, negentropy catch-up
-    jobs/            payload parsing, validation, Job, state machine
-    store/           SQLite access and migrations
-    scheduler/       due loop, prewarm, lateness
-    publisher/       relay pool, delivery attempts, retries
-    feedback/        7000 building and routing
-    announce/        kinds 0, 10002, 31990
-    metrics.rs
-  admin/             SvelteKit app, built into admin/build and embedded
+    jobs.rs          payload parsing and validation
+    lifecycle.rs     cancellation, shared by the save hook, the scheduler and boot
+    store.rs         SQLite access
+    scheduler.rs     due loop, prewarm, lateness
+    publisher/       connection pool, delivery attempts, retries
+    feedback.rs      7000 building and ordering
+    net.rs           relay url parsing, private address checks
+    intake/          (milestone 2) public relay subscriptions, cursors, negentropy catch-up
+    announce/        (milestone 2) kinds 0, 10002, 31990
+  tests/             integration tests (in process, and the real binary for restarts)
+  admin/             (milestone 3) SvelteKit app, built into admin/build and embedded
   deploy/
   docs/
   spikes/
@@ -396,6 +413,7 @@ In rust-nostr's `LocalRelay`, both found by the spike. We fix them in our fork, 
 
 - NIP-42 compares the AUTH `relay` tag with `ws://{bind address}`, which cannot be configured. Behind a public URL, authentication always fails. It needs a configurable public URL.
 - The query and write policies do not receive the authenticated pubkey, so reads cannot be limited to the author.
+- A client that disconnects without a close frame is logged at `ERROR` level, which floods the operator's logs. It should be a debug message.
 
 In the spec, to propose upstream:
 
@@ -407,7 +425,7 @@ In the spec, to propose upstream:
 
 ## 15. Milestones
 
-1. **Core**: config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
+1. **Core** (done 2026-11-28): config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
 2. **Reach**: announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
 3. **Admin**: NIP-98 login, sessions, admin API, NIP-86, then the TypeScript app.
 4. **Hardening**: per-requester quotas, retention purge, metrics, Docker image, deploy examples.
