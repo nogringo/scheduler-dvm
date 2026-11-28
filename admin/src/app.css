@@ -1,0 +1,220 @@
+:root {
+	--board: #12233d;
+	--panel: #1a2f4f;
+	--panel-raised: #213a60;
+	--line: #2c4468;
+	--ink: #e8eef7;
+	--muted: #93a4bf;
+	--amber: #ffb81c;
+	--amber-ink: #241a00;
+	--go: #5fd08a;
+	--stop: #ff5a4e;
+	--wait: #8fb8ff;
+
+	--font: 'Overpass Variable', system-ui, sans-serif;
+	/* Major third scale. */
+	--step--1: 0.8rem;
+	--step-0: 1rem;
+	--step-1: 1.25rem;
+	--step-2: 1.563rem;
+	--step-3: 1.953rem;
+	--step-4: 2.441rem;
+
+	--space-1: 0.25rem;
+	--space-2: 0.5rem;
+	--space-3: 0.75rem;
+	--space-4: 1rem;
+	--space-5: 1.5rem;
+	--space-6: 2rem;
+	--space-7: 3rem;
+	--radius: 4px;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html {
+	background: var(--board);
+	color: var(--ink);
+	font-family: var(--font);
+	font-size: 16px;
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+}
+
+body {
+	margin: 0;
+	min-height: 100vh;
+}
+
+h1,
+h2,
+h3 {
+	line-height: 1.2;
+	margin: 0;
+	font-weight: 700;
+}
+
+h1 {
+	font-size: var(--step-3);
+	letter-spacing: -0.01em;
+}
+
+h2 {
+	font-size: var(--step-1);
+}
+
+p {
+	margin: 0;
+	max-width: 70ch;
+}
+
+a {
+	color: var(--amber);
+	text-underline-offset: 0.2em;
+}
+
+.num {
+	font-variant-numeric: tabular-nums;
+}
+
+.muted {
+	color: var(--muted);
+}
+
+:focus-visible {
+	outline: 2px solid var(--amber);
+	outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+	font: inherit;
+	color: inherit;
+}
+
+button {
+	cursor: pointer;
+	border: 1px solid var(--line);
+	background: var(--panel);
+	border-radius: var(--radius);
+	padding: var(--space-2) var(--space-4);
+	font-weight: 600;
+}
+
+button:hover:not(:disabled) {
+	background: var(--panel-raised);
+}
+
+button:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+button.primary {
+	background: var(--amber);
+	color: var(--amber-ink);
+	border-color: var(--amber);
+}
+
+button.primary:hover:not(:disabled) {
+	background: #ffc94d;
+}
+
+button.danger {
+	border-color: var(--stop);
+	color: var(--stop);
+	background: transparent;
+}
+
+input,
+select,
+textarea {
+	font-size: var(--step-0);
+	font-weight: 400;
+	background: var(--board);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	padding: var(--space-2) var(--space-3);
+	width: 100%;
+}
+
+textarea {
+	resize: vertical;
+	line-height: 1.4;
+}
+
+label {
+	display: grid;
+	align-content: start;
+	gap: var(--space-1);
+	font-weight: 600;
+	font-size: var(--step--1);
+}
+
+label .hint {
+	font-weight: 400;
+	color: var(--muted);
+}
+
+table {
+	width: 100%;
+	border-collapse: collapse;
+	font-variant-numeric: tabular-nums;
+}
+
+th {
+	text-align: left;
+	font-weight: 600;
+	font-size: var(--step--1);
+	color: var(--muted);
+	padding: var(--space-2) var(--space-3);
+	border-bottom: 1px solid var(--line);
+}
+
+td {
+	padding: var(--space-3);
+	border-bottom: 1px solid var(--line);
+	vertical-align: top;
+}
+
+.error {
+	border-left: 3px solid var(--stop);
+	background: rgba(255, 90, 78, 0.08);
+	padding: var(--space-3) var(--space-4);
+}
+
+.notice {
+	border-left: 3px solid var(--amber);
+	background: rgba(255, 184, 28, 0.08);
+	padding: var(--space-3) var(--space-4);
+}
+
+.page {
+	display: grid;
+	gap: var(--space-6);
+	padding: var(--space-6);
+	max-width: 1200px;
+}
+
+.table-wrap {
+	overflow-x: auto;
+}
+
+@media (max-width: 640px) {
+	.page {
+		padding: var(--space-4);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	* {
+		transition: none !important;
+		animation: none !important;
+	}
+}

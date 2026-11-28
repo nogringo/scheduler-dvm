@@ -212,41 +212,45 @@ They are stored in the inbox relay and sent to the announcement relays at boot, 
 
 ### 4.10 Admin
 
-**Login.** The operator signs in with a NIP-07 extension or a NIP-46 remote signer. For `nostrconnect://`, the relays are `wss://promenade.fiatjaf.com`, `wss://relay.ditto.pub` and `wss://relay.primal.net`. The login request is signed with NIP-98 (kind 27235). The server checks:
+**Login.** The operator signs in with a NIP-07 extension or a NIP-46 remote signer (a `bunker://` address, or a `nostrconnect://` QR code asking only for `sign_event:27235`). For `nostrconnect://`, the relays are `wss://promenade.fiatjaf.com`, `wss://relay.ditto.pub` and `wss://relay.primal.net`. The login request is signed with NIP-98 (kind 27235). The server checks:
 
-- the pubkey is in `admins` from the static config;
+- the pubkey is in `admins` from the static config (no admin configured means no login);
 - `created_at` is within 60 seconds;
-- the URL matches `public_url`, and the method and the payload hash match;
-- the event id has not been seen before.
+- the `u` tag is `<public url in https form>/api/admin/login`, and the method matches (and the payload hash, when present);
+- the signature has not been used before. The guard is keyed on the signature, not the id: two events signed in the same second for the same request share an id, while a replay reuses the exact signature.
 
-It then sets an `HttpOnly`, `Secure`, `SameSite=Strict` session cookie (12 hours by default). Signing every API call through a NIP-46 signer would be too slow. Admins cannot be added from the UI, so a stolen session cannot create new admins.
+It then sets an `HttpOnly`, `SameSite=Strict` session cookie (`Secure` when the public url is `wss://`), valid 12 hours by default. Only a SHA-256 hash of the token is stored in SQLite, so sessions survive a restart. Signing every API call through a NIP-46 signer would be too slow. Mutating requests must carry an `X-Requested-With` header, which a cross-site form cannot set. Admins cannot be added from the UI, so a stolen session cannot create new admins.
 
-**NIP-86.** Implemented for standard relay management, so any NIP-86 tool works too: `supportedmethods`, `banpubkey`, `listbannedpubkeys`, `banevent`, `listbannedevents`, `blockip`, `unblockip`, `listblockedips`, `changerelayname`, `changerelaydescription`, `changerelayicon`. Every NIP-86 call is authorized with NIP-98.
+**NIP-86.** Implemented on `POST /` with `Content-Type: application/nostr+json+rpc`, so any NIP-86 tool works too: `supportedmethods`, `banpubkey`, `unbanpubkey`, `listbannedpubkeys`, `banevent`, `unbanevent`, `listbannedevents`, `blockip`, `unblockip`, `listblockedips`, `changerelayname`, `changerelaydescription`, `changerelayicon`. Every call is authorized with NIP-98 and must carry the `payload` tag, as NIP-86 requires. NIP-86 says `u` is "the relay URL": both its `https://` and `wss://` forms are accepted. Other methods answer with an `error`.
 
 **Admin API** (JSON, session cookie):
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/admin/overview` | health, pending count, next due job, recent failures, publication lateness |
-| `GET /api/admin/jobs` | job list, filtered by state, time range, requester or kind, with a cursor |
+| `POST /api/admin/login`, `POST /api/admin/logout`, `GET /api/admin/me` | session |
+| `GET /api/admin/overview` | job counts, next due job, publication lateness over 24 hours (p50, p95, max, in ms), recent failures, intake relay status |
+| `GET /api/admin/jobs` | job list, filtered by state, requester or kind, with a keyset cursor |
 | `GET /api/admin/jobs/{id}` | job metadata and its delivery timeline |
 | `POST /api/admin/jobs/{id}/reveal` | decrypts and returns the scheduled event. Audited. Disabled when `admin.allow_content_reveal = false` |
 | `POST /api/admin/jobs/{id}/cancel` | operator cancellation, with a 7000 `cancelled` (`cancelled by the operator`) |
-| `POST /api/admin/jobs/{id}/retry` | retries a failed job |
-| `GET /api/admin/relays` | target relay health: success rate, latency, last error |
-| `GET/PUT /api/admin/settings` | runtime settings (section 9) |
-| `GET /api/admin/audit` | admin actions |
+| `POST /api/admin/jobs/{id}/retry` | publishes a failed job again, now |
+| `GET /api/admin/relays` | target relay health over 7 days, intake relay status, announcement relays |
+| `GET/PUT /api/admin/settings` | runtime settings (section 9). `PUT` merges the top-level keys it receives, refuses unknown ones, and applies the rest live |
+| `GET/POST /api/admin/bans`, `DELETE /api/admin/bans/{kind}/{value}` | bans, the same as through NIP-86 |
+| `GET /api/admin/audit` | admin actions, newest first |
+
+Settings apply without a restart: a new intake list restarts the intake tasks, and a new profile or relay list is announced again at once (with a `created_at` strictly later than the stored announcements, since replaceable events lose ties). `publish_concurrency` is the exception: the answer lists it in `restart_required`.
 
 **Screens.** The app has six screens:
 
-- Overview;
-- Jobs, with a detail panel showing metadata, deliveries and the reveal button;
-- Target relays;
-- Moderation (bans);
-- Settings (limits, intake and announcement relays, retention, lateness, profile);
+- Board: the next scheduled publications as a departure board (time, countdown, event kind, target relay, requester), punctuality over 24 hours, job counts, recent failures, intake status;
+- Jobs, with a side panel showing metadata, deliveries, the actions (cancel, publish now, ban the requester) and a button to show the content;
+- Relays;
+- Moderation;
+- Settings, in human units (days, minutes, seconds);
 - Audit log.
 
-The SvelteKit app is built with the static adapter into `admin/build`, which is embedded in the binary with `rust-embed`.
+The SvelteKit app (SvelteKit 3, Svelte 5) is built with the static adapter into `admin/build`, served under `/admin` with absolute asset paths, and embedded in the binary with `rust-embed`. Unknown `/admin/...` paths get `index.html`, so client-side routes survive a reload. Fonts are bundled: the admin page loads nothing from third parties. Without a build, `/admin` answers 503 with the command to run.
 
 ## 5. Job lifecycle
 
@@ -320,7 +324,7 @@ Defaults, all editable from the admin except the event size:
 
 Anyone can make the DVM open a connection to a URL of their choice, so private targets are refused twice: a URL naming `localhost` or a private address is rejected on arrival with an `invalid:` answer, and the publisher only connects to the public addresses a hostname resolves to.
 
-Bans by pubkey or IP come from NIP-86. Payment is out of scope for v1. A later version could add a NIP-90 `payment-required` step.
+Bans are managed from the admin or through NIP-86. Banning a pubkey cancels its scheduled jobs and refuses its new requests. Banning a request cancels its job and deletes it from the event store. A blocked IP address cannot connect to the relay (403 at the HTTP level) nor write through a connection opened before the block. Payment is out of scope for v1. A later version could add a NIP-90 `payment-required` step.
 
 ## 9. Configuration
 
@@ -388,7 +392,10 @@ scheduler-dvm/
     config.rs        static configuration
     settings.rs      runtime settings
     clock.rs         injectable clock
-    http.rs          router, NIP-11, websocket upgrade (later: NIP-86, NIP-98, admin API, static files)
+    http.rs          router, NIP-11, websocket upgrade
+    admin/           NIP-98 login, sessions, admin API, NIP-86, embedded app
+    context.rs       what the admin and NIP-86 act on: live settings, bans, cancel, retry, reveal
+    moderation.rs    in-memory ban sets read on every event
     relay/           LocalRelay setup, write policy, query policy, NotifyingDb
     jobs.rs          payload parsing and validation
     lifecycle.rs     cancellation, shared by the save hook, the scheduler and boot
@@ -400,7 +407,7 @@ scheduler-dvm/
     intake.rs        public relay subscriptions, cursors, negentropy catch-up, NIP-42
     announce.rs      kinds 0, 10002, 31990
   tests/             integration tests (in process, and the real binary for restarts)
-  admin/             (milestone 3) SvelteKit app, built into admin/build and embedded
+  admin/             SvelteKit app (npm run build), built into admin/build and embedded
   deploy/
   docs/
   spikes/
@@ -434,6 +441,6 @@ In the spec, to propose upstream:
 
 1. **Core** (done 2026-11-28): config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
 2. **Reach** (done 2026-11-28): announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
-3. **Admin**: NIP-98 login, sessions, admin API, NIP-86, then the TypeScript app.
+3. **Admin** (done 2026-11-28): NIP-98 login, sessions, admin API, NIP-86, then the SvelteKit app.
 4. **Hardening**: per-requester quotas, retention purge, metrics, Docker image, deploy examples.
 5. **Privacy upgrade**: the two `LocalRelay` changes in our fork, then author-only reads with NIP-42.

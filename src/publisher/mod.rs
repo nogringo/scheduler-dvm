@@ -172,7 +172,7 @@ impl Publisher {
     }
 
     async fn published(&self, job: &Job, accepted: usize, total: usize) -> anyhow::Result<bool> {
-        let changed = self.store.mark_published(&job.request_id, self.clock.now()).await?;
+        let changed = self.store.mark_published(&job.request_id, self.clock.now_ms()).await?;
         if changed {
             tracing::info!("published {} ({accepted}/{total} relays)", job.summary());
             let text = published_message(accepted, total);

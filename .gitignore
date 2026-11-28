@@ -2,3 +2,6 @@ target/
 data/
 config.toml
 *.key
+admin/node_modules/
+admin/build/
+admin/.svelte-kit/

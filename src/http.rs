@@ -2,34 +2,36 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use nostr::prelude::PublicKey;
 use hyper_util::rt::TokioIo;
+use nostr::prelude::{PublicKey, ToBech32};
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use crate::admin;
+use crate::context::Context;
 use crate::relay::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE};
 use crate::settings::Profile;
-use crate::store::Store;
 
 #[derive(Clone)]
-pub struct HttpState {
+pub struct AppState {
     pub relay: LocalRelay,
-    pub store: Store,
-    pub nip11: Arc<Value>,
-    pub landing: Arc<String>,
-    pub trust_proxy_headers: bool,
+    pub ctx: Arc<Context>,
 }
 
-pub fn router(state: HttpState) -> Router {
+pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(root).options(preflight))
+        .route("/", get(root).post(rpc).options(preflight))
         .route("/healthz", get(healthz))
+        .nest("/api/admin", admin::router())
+        .route("/admin", get(admin::admin_index))
+        .route("/admin/", get(admin::admin_index))
+        .route("/admin/{*path}", get(admin::admin_asset))
         .with_state(state)
 }
 
@@ -90,12 +92,16 @@ async fn preflight() -> Response {
 }
 
 async fn root(
-    State(state): State<HttpState>,
+    State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let client = client_addr(&headers, peer, state.trust_proxy_headers);
+    let ctx = &state.ctx;
+    let client = client_addr(&headers, peer, ctx.trust_proxy_headers);
+    if ctx.bans.ip(&client.ip()) {
+        return (StatusCode::FORBIDDEN, "blocked").into_response();
+    }
 
     if is_websocket_upgrade(&headers) {
         let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY) else {
@@ -127,15 +133,30 @@ async fn root(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("application/nostr+json"));
+    let profile = ctx.settings.get().profile;
     if wants_nip11 {
-        return (CORS, [(header::CONTENT_TYPE, "application/nostr+json")], state.nip11.to_string()).into_response();
+        let doc = nip11(&ctx.keys.public_key(), ctx.admins.first(), &profile);
+        return (CORS, [(header::CONTENT_TYPE, "application/nostr+json")], doc.to_string()).into_response();
     }
 
-    Html(state.landing.as_str().to_owned()).into_response()
+    let npub = ctx.keys.public_key().to_bech32().unwrap_or_default();
+    Html(landing(&npub, ctx.public_url.as_str(), &profile)).into_response()
 }
 
-async fn healthz(State(state): State<HttpState>) -> Response {
-    match sqlx::query("SELECT 1").execute(state.store.pool()).await {
+/// NIP-86 lives on the relay's own url.
+async fn rpc(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let is_rpc = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(admin::nip86_content_type()));
+    if !is_rpc {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected application/nostr+json+rpc").into_response();
+    }
+    admin::nip86(State(state), headers, body).await
+}
+
+async fn healthz(State(state): State<AppState>) -> Response {
+    match sqlx::query("SELECT 1").execute(state.ctx.store.pool()).await {
         Ok(_) => "ok".into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("state store: {e}")).into_response(),
     }

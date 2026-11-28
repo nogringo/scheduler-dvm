@@ -10,6 +10,7 @@ use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
 use crate::jobs::{self, Rejection};
+use crate::moderation::Bans;
 use crate::settings::SharedSettings;
 use crate::store::Store;
 
@@ -23,6 +24,7 @@ pub struct SchedulerWritePolicy {
     pub clock: SharedClock,
     pub settings: SharedSettings,
     pub feedback: Feedback,
+    pub bans: Bans,
 }
 
 impl std::fmt::Debug for SchedulerWritePolicy {
@@ -34,6 +36,9 @@ impl std::fmt::Debug for SchedulerWritePolicy {
 impl SchedulerWritePolicy {
     /// `source` is the intake relay the event came from, where an `error` 7000 must go too.
     pub async fn check(&self, event: &Event, source: Option<&RelayUrl>) -> Result<(), Rejection> {
+        if self.bans.pubkey(&event.pubkey) || self.bans.event(&event.id) {
+            return Err(Rejection::blocked("banned from this DVM"));
+        }
         if jobs::is_job_request(event) {
             self.check_job(event, source).await
         } else if event.kind == Kind::EventDeletion {
@@ -100,9 +105,12 @@ impl WritePolicy for SchedulerWritePolicy {
     fn admit_event<'a>(
         &'a self,
         event: &'a Event,
-        _addr: &'a SocketAddr,
+        addr: &'a SocketAddr,
     ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
+            if self.bans.ip(&addr.ip()) {
+                return WritePolicyResult::reject(MachineReadablePrefix::Blocked, "banned from this DVM");
+            }
             match self.check(event, None).await {
                 Ok(()) => WritePolicyResult::Accept,
                 Err(rejection) => WritePolicyResult::reject(rejection.prefix, rejection.message),

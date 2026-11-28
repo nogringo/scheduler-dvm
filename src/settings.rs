@@ -90,4 +90,8 @@ impl SharedSettings {
     pub fn get(&self) -> Settings {
         self.0.read().unwrap().clone()
     }
+
+    pub fn set(&self, settings: Settings) {
+        *self.0.write().unwrap() = settings;
+    }
 }

@@ -190,17 +190,28 @@ impl TestDvm {
     }
 
     pub async fn start_with_keys(settings: Settings, keys: Keys) -> Self {
-        Self::launch(settings, Arc::new(SystemClock), keys).await
+        Self::launch(settings, Arc::new(SystemClock), keys, |_| {}).await
     }
 
     pub async fn start_with_clock(settings: Settings, clock: SharedClock) -> Self {
-        Self::launch(settings, clock, Keys::generate()).await
+        Self::launch(settings, clock, Keys::generate(), |_| {}).await
     }
 
-    async fn launch(settings: Settings, clock: SharedClock, keys: Keys) -> Self {
+    /// With these admins, and a chance to adjust the static config.
+    pub async fn start_admin(settings: Settings, admins: &[&Keys], tweak: impl FnOnce(&mut Config)) -> Self {
+        let admins: Vec<String> = admins.iter().map(|k| k.public_key().to_bech32().unwrap()).collect();
+        Self::launch(settings, Arc::new(SystemClock), Keys::generate(), |config| {
+            config.admins = admins;
+            tweak(config);
+        })
+        .await
+    }
+
+    async fn launch(settings: Settings, clock: SharedClock, keys: Keys, tweak: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         seed_settings(dir.path(), &settings).await;
-        let config = test_config(dir.path(), "127.0.0.1:0".parse().unwrap());
+        let mut config = test_config(dir.path(), "127.0.0.1:0".parse().unwrap());
+        tweak(&mut config);
         let dvm = scheduler_dvm::start(&config, keys, clock).await.unwrap();
         let url = format!("ws://{}", dvm.addr);
         let http = format!("http://{}", dvm.addr);
@@ -217,6 +228,115 @@ impl TestDvm {
 
     pub async fn job(&self, request_id: &EventId) -> JobRow {
         self.dvm.store.job(request_id).await.unwrap().expect("job row")
+    }
+}
+
+// The admin API, as the browser app uses it
+
+/// What NIP-98 `u` tags name for the test config's `wss://dvm.example.com`.
+pub const HTTP_BASE: &str = "https://dvm.example.com";
+
+pub fn nip98(keys: &Keys, url: &str, method: &str, body: Option<&[u8]>, created_at: Timestamp) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut tags = vec![Tag::parse(["u", url]).unwrap(), Tag::parse(["method", method]).unwrap()];
+    if let Some(body) = body {
+        tags.push(Tag::parse(["payload", &hex::encode(sha2::Sha256::digest(body))]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::HttpAuth, "").tags(tags).custom_created_at(created_at).finalize(keys).unwrap();
+    format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap()))
+}
+
+pub struct AdminClient {
+    http: reqwest::Client,
+    base: String,
+    pub cookie: Option<String>,
+}
+
+pub type ApiReply = (u16, Value);
+
+impl AdminClient {
+    pub fn new(t: &TestDvm) -> Self {
+        Self { http: reqwest::Client::new(), base: t.http.clone(), cookie: None }
+    }
+
+    async fn read(response: reqwest::Response) -> (u16, Value, Option<String>) {
+        let status = response.status().as_u16();
+        let cookie = response.headers().get("set-cookie").map(|v| v.to_str().unwrap().to_string());
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)), cookie)
+    }
+
+    pub async fn login_with(&mut self, authorization: Option<String>) -> (u16, Value, Option<String>) {
+        let mut req = self.http.post(format!("{}/api/admin/login", self.base));
+        if let Some(auth) = authorization {
+            req = req.header("Authorization", auth);
+        }
+        let (status, body, set_cookie) = Self::read(req.send().await.unwrap()).await;
+        if let Some(c) = &set_cookie {
+            self.cookie = c.split(';').next().map(String::from).filter(|c| !c.ends_with('='));
+        }
+        (status, body, set_cookie)
+    }
+
+    pub async fn login(&mut self, keys: &Keys) {
+        let auth = nip98(keys, &format!("{HTTP_BASE}/api/admin/login"), "POST", None, Timestamp::now());
+        let (status, body, _) = self.login_with(Some(auth)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    fn with_cookie(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.cookie {
+            Some(cookie) => req.header("Cookie", cookie),
+            None => req,
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> ApiReply {
+        let req = self.with_cookie(self.http.get(format!("{}{path}", self.base)));
+        let (status, body, _) = Self::read(req.send().await.unwrap()).await;
+        (status, body)
+    }
+
+    pub async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> ApiReply {
+        let mut req = self
+            .with_cookie(self.http.request(method, format!("{}{path}", self.base)))
+            .header("X-Requested-With", "scheduler-dvm");
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let (status, body, _) = Self::read(req.send().await.unwrap()).await;
+        (status, body)
+    }
+
+    pub async fn post(&self, path: &str, body: Option<Value>) -> ApiReply {
+        self.send(reqwest::Method::POST, path, body).await
+    }
+
+    pub async fn put(&self, path: &str, body: Value) -> ApiReply {
+        self.send(reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> ApiReply {
+        self.send(reqwest::Method::DELETE, path, None).await
+    }
+
+    pub async fn nip86(&self, keys: &Keys, url: &str, method: &str, params: Value) -> ApiReply {
+        let body = serde_json::to_vec(&json!({ "method": method, "params": params })).unwrap();
+        let auth = nip98(keys, url, "POST", Some(&body), Timestamp::now());
+        let req = self
+            .http
+            .post(format!("{}/", self.base))
+            .header("Content-Type", "application/nostr+json+rpc")
+            .header("Authorization", auth)
+            .body(body);
+        let (status, body, _) = Self::read(req.send().await.unwrap()).await;
+        (status, body)
+    }
+
+    pub async fn nip11(&self) -> Value {
+        let response = self.http.get(&self.base).header("Accept", "application/nostr+json").send().await.unwrap();
+        response.json().await.unwrap()
     }
 }
 

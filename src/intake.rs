@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -10,6 +10,7 @@ use nostr_database::{DatabaseEventStatus, NostrDatabase};
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -43,6 +44,59 @@ pub struct Intake {
     pub store: Store,
     pub clock: SharedClock,
     pub settings: SharedSettings,
+    pub statuses: IntakeStatuses,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IntakeStatus {
+    /// Subscribed and past the first EOSE.
+    pub connected: bool,
+    pub last_error: Option<String>,
+}
+
+pub type IntakeStatuses = Arc<Mutex<HashMap<RelayUrl, IntakeStatus>>>;
+
+/// Runs one intake task per configured relay, and follows changes to the list.
+pub struct IntakeSupervisor {
+    prototype: Intake,
+    tasks: Mutex<HashMap<RelayUrl, JoinHandle<()>>>,
+}
+
+impl IntakeSupervisor {
+    /// `prototype.url` is ignored: each task gets its own.
+    pub fn new(prototype: Intake) -> Self {
+        Self { prototype, tasks: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn sync(&self, urls: &[RelayUrl]) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|url, task| {
+            let keep = urls.contains(url);
+            if !keep {
+                task.abort();
+                self.prototype.statuses.lock().unwrap().remove(url);
+            }
+            keep
+        });
+        for url in urls {
+            if !tasks.contains_key(url) {
+                let intake = Intake { url: url.clone(), ..self.prototype.clone() };
+                tasks.insert(url.clone(), tokio::spawn(intake.run()));
+            }
+        }
+    }
+
+    pub fn statuses(&self) -> Vec<(RelayUrl, IntakeStatus)> {
+        let statuses = self.prototype.statuses.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap();
+        tasks.keys().map(|url| (url.clone(), statuses.get(url).cloned().unwrap_or_default())).collect()
+    }
+
+    pub fn shutdown(&self) {
+        for (_, task) in self.tasks.lock().unwrap().drain() {
+            task.abort();
+        }
+    }
 }
 
 struct Session {
@@ -63,6 +117,7 @@ impl Intake {
             let started = Instant::now();
             if let Err(e) = self.session(&mut refused).await {
                 tracing::warn!("intake {}: {e:#}", self.url);
+                self.set_status(false, Some(format!("{e:#}")));
             }
             if started.elapsed() > MAX_BACKOFF {
                 backoff = Duration::from_secs(1);
@@ -129,6 +184,7 @@ impl Intake {
             }
             "EOSE" if sub == LIVE && !s.synced => {
                 s.synced = true;
+                self.set_status(true, None);
                 self.save_cursor().await;
                 s.reconciler = self.open_reconciliation(&mut s.ws).await?;
             }
@@ -200,6 +256,15 @@ impl Intake {
             .finalize(&self.keys)?;
         send(ws, json!(["AUTH", event])).await?;
         Ok(event.id)
+    }
+
+    fn set_status(&self, connected: bool, last_error: Option<String>) {
+        let mut statuses = self.statuses.lock().unwrap();
+        let status = statuses.entry(self.url.clone()).or_default();
+        status.connected = connected;
+        if last_error.is_some() || connected {
+            status.last_error = last_error;
+        }
     }
 
     async fn save_cursor(&self) {

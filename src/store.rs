@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use nostr::prelude::{EventId, PublicKey, RelayUrl, Timestamp};
 use serde_json::{Map, Value};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
@@ -71,6 +71,7 @@ pub struct JobRow {
     pub published_at: Option<Timestamp>,
     pub last_error: Option<String>,
     pub received_at: Timestamp,
+    pub lateness_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +101,7 @@ pub enum CancelOutcome {
 macro_rules! columns {
     () => {
         "request_id, requester, job_id, schedule_at, event_id, event_kind, event_author, \
-         relays, source, state, state_at, published_at, last_error, received_at"
+         relays, source, state, state_at, published_at, last_error, received_at, lateness_ms"
     };
 }
 
@@ -135,7 +136,7 @@ impl Store {
         let inserted = sqlx::query(concat!(
             "INSERT INTO jobs (",
             columns!(),
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, NULL, NULL, ?) ON CONFLICT DO NOTHING"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, NULL, NULL, ?, NULL) ON CONFLICT DO NOTHING"
         ))
         .bind(job.request_id.to_hex())
         .bind(job.requester.to_hex())
@@ -201,13 +202,15 @@ impl Store {
         self.transition(request_id, JobState::Scheduled, JobState::Publishing, now, None).await
     }
 
-    pub async fn mark_published(&self, request_id: &EventId, now: Timestamp) -> anyhow::Result<bool> {
+    pub async fn mark_published(&self, request_id: &EventId, now_ms: u64) -> anyhow::Result<bool> {
+        let now = (now_ms / 1000) as i64;
         let changed = sqlx::query(
-            "UPDATE jobs SET state = 'published', state_at = ?, published_at = ?, last_error = NULL \
-             WHERE request_id = ? AND state = 'publishing'",
+            "UPDATE jobs SET state = 'published', state_at = ?, published_at = ?, last_error = NULL, \
+             lateness_ms = ? - schedule_at * 1000 WHERE request_id = ? AND state = 'publishing'",
         )
-        .bind(now.as_secs() as i64)
-        .bind(now.as_secs() as i64)
+        .bind(now)
+        .bind(now)
+        .bind(now_ms as i64)
         .bind(request_id.to_hex())
         .execute(&self.pool)
         .await?
@@ -223,6 +226,11 @@ impl Store {
         now: Timestamp,
     ) -> anyhow::Result<bool> {
         self.transition(request_id, from, JobState::Failed, now, Some(error)).await
+    }
+
+    /// `failed -> publishing`, when the operator retries a job.
+    pub async fn retry(&self, request_id: &EventId, now: Timestamp) -> anyhow::Result<bool> {
+        self.transition(request_id, JobState::Failed, JobState::Publishing, now, None).await
     }
 
     async fn transition(
@@ -433,5 +441,269 @@ fn job_row(row: &SqliteRow) -> anyhow::Result<JobRow> {
         published_at: row.try_get::<Option<i64>, _>("published_at")?.map(|s| Timestamp::from_secs(s as u64)),
         last_error: row.try_get("last_error")?,
         received_at: ts("received_at")?,
+        lateness_ms: row.try_get("lateness_ms")?,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobQuery {
+    pub state: Option<JobState>,
+    pub requester: Option<PublicKey>,
+    pub kind: Option<u16>,
+    /// Keyset cursor: the last row of the previous page.
+    pub after: Option<(Timestamp, EventId)>,
+    pub ascending: bool,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayHealth {
+    pub relay: String,
+    pub attempts: u64,
+    pub accepted: u64,
+    pub rejected: u64,
+    pub unreachable: u64,
+    pub timeout: u64,
+    pub avg_latency_ms: Option<f64>,
+    pub last_at: Timestamp,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BanKind {
+    Pubkey,
+    Event,
+    Ip,
+}
+
+impl BanKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pubkey => "pubkey",
+            Self::Event => "event",
+            Self::Ip => "ip",
+        }
+    }
+}
+
+impl FromStr for BanKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        Ok(match s {
+            "pubkey" => Self::Pubkey,
+            "event" => Self::Event,
+            "ip" => Self::Ip,
+            other => bail!("unknown ban kind: {other}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Ban {
+    pub kind: BanKind,
+    pub value: String,
+    pub reason: Option<String>,
+    pub at: Timestamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: Timestamp,
+    pub admin: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub details: Option<String>,
+}
+
+impl Store {
+    pub async fn list_jobs(&self, q: &JobQuery) -> anyhow::Result<Vec<JobRow>> {
+        let mut b: QueryBuilder<Sqlite> = QueryBuilder::new(concat!("SELECT ", columns!(), " FROM jobs WHERE 1 = 1"));
+        if let Some(state) = q.state {
+            b.push(" AND state = ").push_bind(state.as_str());
+        }
+        if let Some(requester) = &q.requester {
+            b.push(" AND requester = ").push_bind(requester.to_hex());
+        }
+        if let Some(kind) = q.kind {
+            b.push(" AND event_kind = ").push_bind(kind as i64);
+        }
+        if let Some((at, id)) = &q.after {
+            b.push(if q.ascending { " AND (schedule_at, request_id) > (" } else { " AND (schedule_at, request_id) < (" });
+            b.push_bind(at.as_secs() as i64).push(", ").push_bind(id.to_hex()).push(")");
+        }
+        b.push(if q.ascending { " ORDER BY schedule_at ASC, request_id ASC" } else { " ORDER BY schedule_at DESC, request_id DESC" });
+        b.push(" LIMIT ").push_bind(q.limit.clamp(1, 500) as i64);
+        b.build().fetch_all(&self.pool).await?.iter().map(job_row).collect()
+    }
+
+    pub async fn recent_failures(&self, limit: u32) -> anyhow::Result<Vec<JobRow>> {
+        sqlx::query(concat!("SELECT ", columns!(), " FROM jobs WHERE state = 'failed' ORDER BY state_at DESC LIMIT ?"))
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(job_row)
+            .collect()
+    }
+
+    pub async fn state_counts(&self) -> anyhow::Result<Vec<(JobState, u64)>> {
+        let rows = sqlx::query("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get::<String, _>(0)?.parse()?, row.try_get::<i64, _>(1)? as u64)))
+            .collect()
+    }
+
+    pub async fn lateness_since(&self, since: Timestamp) -> anyhow::Result<Vec<i64>> {
+        let rows = sqlx::query(
+            "SELECT lateness_ms FROM jobs WHERE lateness_ms IS NOT NULL AND published_at >= ? ORDER BY lateness_ms",
+        )
+        .bind(since.as_secs() as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|row| Ok(row.try_get::<i64, _>(0)?)).collect()
+    }
+
+    pub async fn relay_health(&self, since: Timestamp) -> anyhow::Result<Vec<RelayHealth>> {
+        let rows = sqlx::query(
+            "SELECT relay, COUNT(*) AS attempts, \
+                    SUM(outcome = 'accepted') AS accepted, SUM(outcome = 'rejected') AS rejected, \
+                    SUM(outcome = 'unreachable') AS unreachable, SUM(outcome = 'timeout') AS timeout, \
+                    AVG(latency_ms) AS avg_latency, MAX(at) AS last_at, \
+                    (SELECT message FROM deliveries e WHERE e.relay = d.relay AND e.outcome != 'accepted' \
+                     ORDER BY e.at DESC LIMIT 1) AS last_error \
+             FROM deliveries d WHERE at >= ? GROUP BY relay ORDER BY attempts DESC",
+        )
+        .bind(since.as_secs() as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let count = |col: &str| -> anyhow::Result<u64> { Ok(row.try_get::<i64, _>(col)? as u64) };
+                Ok(RelayHealth {
+                    relay: row.try_get("relay")?,
+                    attempts: count("attempts")?,
+                    accepted: count("accepted")?,
+                    rejected: count("rejected")?,
+                    unreachable: count("unreachable")?,
+                    timeout: count("timeout")?,
+                    avg_latency_ms: row.try_get("avg_latency")?,
+                    last_at: Timestamp::from_secs(row.try_get::<i64, _>("last_at")? as u64),
+                    last_error: row.try_get("last_error")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn bans(&self) -> anyhow::Result<Vec<Ban>> {
+        let rows = sqlx::query("SELECT kind, value, reason, at FROM bans ORDER BY at DESC").fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Ban {
+                    kind: row.try_get::<String, _>("kind")?.parse()?,
+                    value: row.try_get("value")?,
+                    reason: row.try_get("reason")?,
+                    at: Timestamp::from_secs(row.try_get::<i64, _>("at")? as u64),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn add_ban(&self, kind: BanKind, value: &str, reason: Option<&str>, at: Timestamp) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO bans (kind, value, reason, at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (kind, value) DO UPDATE SET reason = excluded.reason",
+        )
+        .bind(kind.as_str())
+        .bind(value)
+        .bind(reason)
+        .bind(at.as_secs() as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_ban(&self, kind: BanKind, value: &str) -> anyhow::Result<bool> {
+        let removed = sqlx::query("DELETE FROM bans WHERE kind = ? AND value = ?")
+            .bind(kind.as_str())
+            .bind(value)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(removed > 0)
+    }
+
+    pub async fn audit(
+        &self,
+        admin: &PublicKey,
+        action: &str,
+        target: Option<&str>,
+        details: Option<&str>,
+        at: Timestamp,
+    ) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO audit (at, admin, action, target, details) VALUES (?, ?, ?, ?, ?)")
+            .bind(at.as_secs() as i64)
+            .bind(admin.to_hex())
+            .bind(action)
+            .bind(target)
+            .bind(details)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn audit_log(&self, before: Option<i64>, limit: u32) -> anyhow::Result<Vec<AuditEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, at, admin, action, target, details FROM audit WHERE id < ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit.clamp(1, 500) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AuditEntry {
+                    id: row.try_get("id")?,
+                    at: Timestamp::from_secs(row.try_get::<i64, _>("at")? as u64),
+                    admin: row.try_get("admin")?,
+                    action: row.try_get("action")?,
+                    target: row.try_get("target")?,
+                    details: row.try_get("details")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_session(&self, token_hash: &str, admin: &PublicKey, now: Timestamp, expires_at: Timestamp) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM admin_sessions WHERE expires_at <= ?")
+            .bind(now.as_secs() as i64)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("INSERT INTO admin_sessions (token_hash, admin, created_at, expires_at) VALUES (?, ?, ?, ?)")
+            .bind(token_hash)
+            .bind(admin.to_hex())
+            .bind(now.as_secs() as i64)
+            .bind(expires_at.as_secs() as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn session(&self, token_hash: &str, now: Timestamp) -> anyhow::Result<Option<PublicKey>> {
+        let row = sqlx::query("SELECT admin FROM admin_sessions WHERE token_hash = ? AND expires_at > ?")
+            .bind(token_hash)
+            .bind(now.as_secs() as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(PublicKey::from_hex(&row.try_get::<String, _>(0)?)?),
+            None => None,
+        })
+    }
+
+    pub async fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?").bind(token_hash).execute(&self.pool).await?;
+        Ok(())
+    }
 }

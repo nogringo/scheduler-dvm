@@ -1,21 +1,24 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::Context as _;
 use nostr::prelude::*;
 use nostr_database::{DatabaseEventStatus, NostrDatabase};
 use nostr_lmdb::NostrLmdb;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::admin::nip98::ReplayGuard;
 use crate::announce::{self, Announcer};
 use crate::clock::SharedClock;
 use crate::config::Config;
+use crate::context::{self, Context};
 use crate::feedback::{self, Feedback, Status};
-use crate::http::{self, HttpState};
-use crate::intake::Intake;
+use crate::http::{self, AppState};
+use crate::intake::{Intake, IntakeSupervisor};
 use crate::jobs;
 use crate::lifecycle::{self, CancelOrigin};
+use crate::moderation::Bans;
 use crate::publisher::{Pool, Publisher, published_message};
 use crate::relay::{self, NotifyingDb, SchedulerQueryPolicy, SchedulerWritePolicy, Sources};
 use crate::scheduler::Scheduler;
@@ -26,23 +29,27 @@ pub struct Dvm {
     pub keys: Keys,
     pub addr: SocketAddr,
     pub store: Store,
+    ctx: Arc<Context>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Dvm {
     pub async fn shutdown(mut self) {
+        self.stop();
+        self.store.close().await;
+    }
+
+    fn stop(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        self.store.close().await;
+        self.ctx.intake.shutdown();
     }
 }
 
 impl Drop for Dvm {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.stop();
     }
 }
 
@@ -56,6 +63,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     );
     let store = Store::open(&config.data_dir.join("state.sqlite")).await?;
     let settings = SharedSettings::new(store.settings().await?);
+    let bans = Bans::load(&store).await?;
     let (feedback, feedback_rx) = Feedback::channel();
     let wake = Arc::new(Notify::new());
     let pool = Arc::new(Pool::new(settings.clone()));
@@ -75,6 +83,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         clock: clock.clone(),
         settings: settings.clone(),
         feedback: feedback.clone(),
+        bans: bans.clone(),
     };
     let relay = relay::build(
         NotifyingDb {
@@ -114,42 +123,56 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         .run(),
     ));
 
-    for url in announce::parse_relays(&settings.get().intake_relays) {
-        let intake = Intake {
-            url,
-            keys: keys.clone(),
-            policy: policy.clone(),
-            relay: relay.clone(),
-            sources: sources.clone(),
-            events: events.clone(),
-            store: store.clone(),
-            clock: clock.clone(),
-            settings: settings.clone(),
-        };
-        tasks.push(tokio::spawn(intake.run()));
-    }
+    let intake = IntakeSupervisor::new(Intake {
+        url: public_url.clone(),
+        keys: keys.clone(),
+        policy: policy.clone(),
+        relay: relay.clone(),
+        sources: sources.clone(),
+        events: events.clone(),
+        store: store.clone(),
+        clock: clock.clone(),
+        settings: settings.clone(),
+        statuses: Default::default(),
+    });
+    intake.sync(&announce::parse_relays(&settings.get().intake_relays));
+
+    let announce = Arc::new(Notify::new());
     tasks.push(tokio::spawn(
         Announcer {
             keys: keys.clone(),
             public_url: public_url.clone(),
             relay: relay.clone(),
+            events: events.clone(),
             pool: pool.clone(),
             clock: clock.clone(),
             settings: settings.clone(),
+            trigger: announce.clone(),
         }
         .run(),
     ));
 
-    let npub = keys.public_key().to_bech32()?;
-    let profile = settings.get().profile;
-    let admin = config.admin_keys()?.into_iter().next();
-    let state = HttpState {
-        relay,
-        store: store.clone(),
-        nip11: Arc::new(http::nip11(&keys.public_key(), admin.as_ref(), &profile)),
-        landing: Arc::new(http::landing(&npub, &config.public_url, &profile)),
+    let ctx = Arc::new(Context {
+        keys: keys.clone(),
+        http_base: context::http_base(&config.public_url)?,
+        public_url,
+        admins: config.admin_keys()?,
+        admin: config.admin.clone(),
         trust_proxy_headers: config.trust_proxy_headers,
-    };
+        started_at: clock.now(),
+        store: store.clone(),
+        events: events.clone(),
+        settings: settings.clone(),
+        bans,
+        feedback: feedback.clone(),
+        publisher: publisher.clone(),
+        intake,
+        announce,
+        clock: clock.clone(),
+        replay: ReplayGuard::default(),
+    });
+    let npub = keys.public_key().to_bech32()?;
+    let state = AppState { relay, ctx: ctx.clone() };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
@@ -162,7 +185,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     }));
 
     tracing::info!("scheduler DVM {npub} listening on {addr}");
-    Ok(Dvm { keys, addr, store, tasks })
+    Ok(Dvm { keys, addr, store, ctx, tasks })
 }
 
 /// The event store is the source of truth for "this job exists". Brings the state store

@@ -3,8 +3,10 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use nostr::prelude::*;
+use nostr_database::NostrDatabase;
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::clock::SharedClock;
 use crate::jobs::JOB_REQUEST;
@@ -18,9 +20,12 @@ pub struct Announcer {
     pub keys: Keys,
     pub public_url: RelayUrl,
     pub relay: LocalRelay,
+    pub events: Arc<dyn NostrDatabase>,
     pub pool: Arc<Pool>,
     pub clock: SharedClock,
     pub settings: SharedSettings,
+    /// Notified when the profile or the relay lists change.
+    pub trigger: Arc<Notify>,
 }
 
 impl Announcer {
@@ -28,13 +33,33 @@ impl Announcer {
         loop {
             self.announce().await;
             let every = self.settings.get().announce_interval_secs.max(60);
-            tokio::time::sleep(Duration::from_secs(every)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(every)) => {}
+                _ = self.trigger.notified() => {}
+            }
+        }
+    }
+
+    /// Replaceable events: one with the same created_at as the stored one loses the tie.
+    async fn next_created_at(&self) -> Timestamp {
+        let now = self.clock.now();
+        let filter = Filter::new()
+            .author(self.keys.public_key())
+            .kinds([Kind::Metadata, Kind::RelayList, Kind::from(31990)]);
+        let latest = match self.events.query(filter).await {
+            Ok(events) => events.iter().map(|e| e.created_at.as_secs()).max(),
+            Err(_) => None,
+        };
+        match latest {
+            Some(latest) if latest >= now.as_secs() => Timestamp::from_secs(latest + 1),
+            _ => now,
         }
     }
 
     pub async fn announce(&self) {
         let settings = self.settings.get();
-        let events = match build(&self.keys, &self.public_url, &settings, self.clock.now()) {
+        let created_at = self.next_created_at().await;
+        let events = match build(&self.keys, &self.public_url, &settings, created_at) {
             Ok(events) => events,
             Err(e) => {
                 tracing::error!("cannot build the announcements: {e:#}");
