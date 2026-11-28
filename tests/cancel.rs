@@ -27,6 +27,7 @@ async fn cancelled_jobs_are_never_published() {
     assert!(ok, "{msg}");
     assert_eq!(t.job(&request.id).await.state, JobState::Cancelled);
     assert!(c.wait_feedback(&id, "cancelled", WAIT).await.is_some());
+    c.auth().await;
     assert!(c.query(json!({ "ids": [request.id] })).await.unwrap().is_empty());
 
     let (ok, msg) = c.publish(&request).await;

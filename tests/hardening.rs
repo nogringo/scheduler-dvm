@@ -120,6 +120,7 @@ async fn purges_finished_jobs_after_the_retention() {
     assert!(c.feedback(&done_id).await.is_empty());
     assert!(c.feedback(&refused_id).await.is_empty(), "orphan error feedback is purged");
     assert_eq!(c.feedback(&kept_id).await.len(), 1, "a scheduled job keeps its feedback");
+    c.auth().await;
     let requests = c.query(json!({ "kinds": [5905], "authors": [keys.public_key()] })).await.unwrap();
     assert!(requests.iter().all(|r| r.id != done.id));
     let deletions = c.query(json!({ "kinds": [5], "authors": [keys.public_key()] })).await.unwrap();

@@ -44,7 +44,7 @@ pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile) -> V
         "name": profile.name,
         "description": format!("{} This relay only accepts kind 5905 job requests and their kind 5 cancellations.", profile.about),
         "self": dvm.to_hex(),
-        "supported_nips": [1, 9, 11, 77, 90],
+        "supported_nips": [1, 9, 11, 42, 77, 90],
         "version": env!("CARGO_PKG_VERSION"),
         // Values the inbox relay enforces (nostr-sdk LocalRelay defaults and our overrides).
         "limitation": {

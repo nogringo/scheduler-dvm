@@ -130,6 +130,7 @@ impl WritePolicy for SchedulerWritePolicy {
         &'a self,
         event: &'a Event,
         addr: &'a SocketAddr,
+        _public_key: Option<&'a PublicKey>,
     ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             if self.bans.ip(&addr.ip()) {

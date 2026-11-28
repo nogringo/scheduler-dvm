@@ -237,11 +237,14 @@ async fn bans_cancel_pending_jobs_and_block_new_ones() {
     assert_eq!(api.delete(&format!("/api/admin/bans/pubkey/{}", spammer.public_key())).await.0, 204);
     assert!(c.publish(&another).await.0);
 
-    let (_, _, request) = schedule(&t, &Keys::generate(), now() + 3600, &[TARGET]).await;
+    let author = Keys::generate();
+    let (_, _, request) = schedule(&t, &author, now() + 3600, &[TARGET]).await;
     let ban = json!({ "kind": "event", "value": request.id.to_hex() });
     assert_eq!(api.post("/api/admin/bans", Some(ban)).await.0, 204);
     assert_eq!(t.job(&request.id).await.state, JobState::Cancelled);
-    assert!(c.query(json!({ "ids": [request.id] })).await.unwrap().is_empty());
+    let mut reader = t.client(&author).await;
+    reader.auth().await;
+    assert!(reader.query(json!({ "ids": [request.id] })).await.unwrap().is_empty());
 
     assert_eq!(api.post("/api/admin/bans", Some(json!({ "kind": "ip", "value": "127.0.0.1" }))).await.0, 204);
     assert!(tokio_tungstenite::connect_async(&t.url).await.is_err(), "blocked IP still connects");

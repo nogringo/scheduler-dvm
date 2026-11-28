@@ -113,7 +113,8 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
             sources: sources.clone(),
         },
         policy.clone(),
-        SchedulerQueryPolicy,
+        SchedulerQueryPolicy { dvm: keys.public_key() },
+        public_url.clone(),
     );
 
     let mut tasks = Vec::new();

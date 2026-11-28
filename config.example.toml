@@ -3,6 +3,7 @@
 # SCHEDULER_DVM_ADMINS (comma separated), SCHEDULER_DVM_TRUST_PROXY_HEADERS, SCHEDULER_DVM_METRICS_TOKEN.
 
 listen = "127.0.0.1:7777"
+# The URL clients connect to. NIP-42 AUTH events must name it, and NIP-98 requests its https form.
 public_url = "wss://dvm.example.com"
 data_dir = "./data"
 

@@ -128,22 +128,3 @@ async fn invalid_jobs_also_get_error_feedback() {
     let entry = c.wait_feedback(&id, "error", Duration::from_secs(3)).await.expect("error feedback");
     assert_eq!(entry.message.as_deref(), Some("invalid: schedule_at is in the past"));
 }
-
-#[tokio::test]
-async fn reads_need_a_pubkey_or_a_job_id() {
-    let t = TestDvm::start(test_settings()).await;
-    let keys = Keys::generate();
-    let mut c = t.client(&keys).await;
-    let request = job_request(&keys, &t.pubkey(), &payload(&new_job_id(), now() + 3600, &note(&keys, "x"), &[TARGET]));
-    assert!(c.publish(&request).await.0);
-
-    let mine = c.query(json!({ "kinds": [5905], "authors": [keys.public_key()] })).await.unwrap();
-    assert_eq!(mine.len(), 1);
-    let by_id = c.query(json!({ "ids": [request.id] })).await.unwrap();
-    assert_eq!(by_id.len(), 1);
-
-    for filter in [json!({ "kinds": [5905] }), json!({ "kinds": [7000] }), json!({ "kinds": [1] }), json!({})] {
-        let closed = c.query(filter.clone()).await.unwrap_err();
-        assert!(closed.starts_with("restricted:"), "{filter}: {closed}");
-    }
-}

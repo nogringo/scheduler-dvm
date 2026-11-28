@@ -158,10 +158,13 @@ pub async fn unreachable_url() -> String {
 
 // The DVM under test
 
+/// What NIP-42 AUTH events must name, whatever address the socket reached.
+pub const PUBLIC_URL: &str = "wss://dvm.example.com";
+
 pub fn test_config(dir: &Path, listen: SocketAddr) -> Config {
     Config {
         listen,
-        public_url: "wss://dvm.example.com".into(),
+        public_url: PUBLIC_URL.into(),
         data_dir: dir.to_path_buf(),
         secret_key_file: None,
         admins: vec![],
@@ -348,6 +351,7 @@ pub struct Client {
     pub keys: Keys,
     dvm: PublicKey,
     subs: u32,
+    challenge: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,26 +364,60 @@ pub struct FeedbackEntry {
 impl Client {
     pub async fn connect(url: &str, dvm: PublicKey, keys: Keys) -> Self {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        Self { ws, keys, dvm, subs: 0 }
+        Self { ws, keys, dvm, subs: 0, challenge: None }
     }
 
     async fn next_json(&mut self) -> Option<Value> {
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(5), self.ws.next()).await.ok()??.ok()?;
             if let Message::Text(text) = frame {
-                return serde_json::from_str(&text).ok();
+                let msg: Value = serde_json::from_str(&text).ok()?;
+                if msg[0] == "AUTH" {
+                    self.challenge = msg[1].as_str().map(String::from);
+                }
+                return Some(msg);
             }
         }
     }
 
-    pub async fn publish(&mut self, event: &Event) -> (bool, String) {
-        self.ws.send(Message::text(json!(["EVENT", event]).to_string())).await.unwrap();
+    async fn wait_ok(&mut self, id: &EventId) -> (bool, String) {
         while let Some(msg) = self.next_json().await {
-            if msg[0] == "OK" && msg[1] == event.id.to_hex() {
+            if msg[0] == "OK" && msg[1] == id.to_hex() {
                 return (msg[2].as_bool().unwrap(), msg[3].as_str().unwrap_or_default().to_string());
             }
         }
-        panic!("no OK for {}", event.id);
+        panic!("no OK for {id}");
+    }
+
+    pub async fn publish(&mut self, event: &Event) -> (bool, String) {
+        self.ws.send(Message::text(json!(["EVENT", event]).to_string())).await.unwrap();
+        self.wait_ok(&event.id).await
+    }
+
+    /// Answers the last AUTH challenge the relay sent, naming `relay` in the event.
+    pub async fn authenticate(&mut self, relay: &str) -> (bool, String) {
+        let challenge = self.challenge.clone().expect("no AUTH challenge received");
+        let event = nip42::ClientAuthentication::new(challenge, RelayUrl::parse(relay).unwrap())
+            .into_event_builder()
+            .finalize(&self.keys)
+            .unwrap();
+        self.ws.send(Message::text(json!(["AUTH", event]).to_string())).await.unwrap();
+        let (ok, msg) = self.wait_ok(&event.id).await;
+        if ok {
+            self.challenge = None;
+        }
+        (ok, msg)
+    }
+
+    /// Authenticates the way a client reacts to `auth-required:`.
+    pub async fn auth(&mut self) {
+        if self.challenge.is_none() {
+            let me = self.keys.public_key();
+            let closed = self.query(json!({ "kinds": [5905], "authors": [me] })).await.unwrap_err();
+            assert!(closed.starts_with("auth-required:"), "{closed}");
+        }
+        let (ok, msg) = self.authenticate(PUBLIC_URL).await;
+        assert!(ok, "{msg}");
     }
 
     /// Stored events, or the CLOSED message when the relay refuses the filter.

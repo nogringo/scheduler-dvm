@@ -35,3 +35,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 tempfile = "3.27.0"
+
+# LocalRelay fixes, see forks/README.md.
+[patch.crates-io]
+nostr-sdk = { path = "forks/nostr-sdk" }

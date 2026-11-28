@@ -16,7 +16,7 @@ A scheduler DVM accepts a signed Nostr event and publishes it at a requested tim
 | Rust for the service, built on rust-nostr's `LocalRelay` | Ready-made embeddable relay, strong typing for the job state machine, one small binary |
 | SvelteKit admin (static adapter), embedded in the binary | The admin is a web UI. Small bundle to embed, little boilerplate for a handful of screens. One binary to deploy |
 | The admin shows job metadata only by default | Operating the service does not need the content. Revealing it is an explicit, audited action |
-| rust-nostr is forked to close the `LocalRelay` gaps (section 14) | No waiting on upstream. The changes can be proposed upstream later |
+| nostr-sdk is forked in `forks/nostr-sdk` to close the `LocalRelay` gaps (section 14) | No waiting on upstream. The changes can be proposed upstream later |
 | Abuse and timing defaults from section 8 | Confirmed as they are |
 
 The `LocalRelay` choices were validated by the spike in [spikes/local-relay](../spikes/local-relay/src/main.rs).
@@ -70,7 +70,8 @@ The client address passed to the relay comes from `X-Forwarded-For` only when `t
 
 - the LMDB store wrapped by `NotifyingDb` (4.5), so the state store hears about a request only after it is saved;
 - a write policy that accepts only kind 5905 events with `p` = DVM and kind 5 events with `p` = DVM and `k` = 5905. A 5905 is decrypted and validated (4.4) before the relay answers, so a bad job gets `OK false` with a clear message such as `invalid: schedule_at is in the past`;
-- a query policy that limits what can be read (section 7);
+- a query policy that limits what can be read, given the NIP-42 authenticated pubkey (section 7);
+- NIP-42 on demand: the relay never asks for authentication by itself. The query policy asks for it when a filter reaches kind 5905 or kind 5, and the relay then sends an AUTH challenge followed by `CLOSED auth-required:`. AUTH events must name `public_url`, not the address the socket reached;
 - `max_event_size` raised to 256 KB (the default 64 KB is too small for long-form events).
 
 The library's order of operations is policy, duplicate check, save, `OK true`. An `OK true` therefore means the job is on disk.
@@ -310,12 +311,13 @@ Reconciliation runs before the scheduler starts. A single instance runs per DVM 
 - **Requests stay off public relays.** Clients that use the DVM's 10002 send their 5905s only to its relay. Public relays see neither the request nor the link between the requester and the DVM.
 - **Content is encrypted at rest.** It stays inside the 5905, encrypted to the DVM key. SQLite, the logs and the admin show metadata only. The key lives in a separate file, so a copy of the data directory alone does not reveal what is scheduled.
 - **Read restrictions on the inbox relay**, enforced by the query policy:
-  - kind 5905 and kind 5 only with an `authors` filter;
-  - kind 7000 only with an `#r` filter;
+  - kind 5905 and kind 5 only to their author, authenticated with NIP-42. Without authentication the answer is `auth-required:`. A filter that names another author is refused with `restricted:`, and one without `authors` is narrowed to the reader;
+  - lookups by `ids` only reach the DVM's own events and, once authenticated, the reader's;
+  - kind 7000 only with an `#r` filter, without authentication: the `job_id` is the secret;
   - kinds 0, 10002 and 31990 only from the DVM;
   - everything else is refused with `restricted:`.
 
-  Without the pubkey or the `job_id`, nobody can list who uses the DVM. Today, anyone who knows a pubkey can still ask for its jobs. Restricting reads to the logged-in author needs the rust-nostr changes listed in section 14.
+  Nobody can list who uses the DVM, and knowing a pubkey does not reveal its jobs: only the key holder can read them. A client that lists its schedules with `{"kinds":[5905],"authors":[...]}`, as the spec describes, must answer the AUTH challenge on this relay.
 - **Purge.** Terminal jobs are purged after the retention period (4.5).
 - **Metrics stay private.** `/metrics` names the target relays requesters chose, so it is only served with a bearer token set in the static config.
 - **Optional proxy.** Publication can go through a SOCKS proxy (Tor), which nostr-sdk supports, so target relays do not see the DVM's address.
@@ -437,6 +439,7 @@ scheduler-dvm/
     net.rs           relay url parsing, private address checks
     intake.rs        public relay subscriptions, cursors, negentropy catch-up, NIP-42
     announce.rs      kinds 0, 10002, 31990
+  forks/             nostr-sdk with the LocalRelay fixes (section 14)
   tests/             integration tests (in process, and the real binary for restarts)
   admin/             SvelteKit app (npm run build), built into admin/build and embedded
   Dockerfile
@@ -452,18 +455,22 @@ scheduler-dvm/
 - **Race tests**: a cancellation sent at the scheduled time, many times in a row. The job must end up either `cancelled` with nothing published, or `published` with a "too late" error.
 - **Restart tests**: kill the process at each crash point from section 6, reopen the data directory and check the reconciliation.
 - **Admin API tests**: NIP-98 signed requests, including expired, replayed and wrong-URL ones.
+- **Privacy tests**: reads of job requests and cancellations with and without NIP-42, by their author and by someone else, and AUTH events that name the socket address instead of the public URL.
 
 ## 14. Known gaps
 
-In rust-nostr's `LocalRelay`, both found by the spike. We fix them in our fork, used through `[patch.crates-io]`:
+In rust-nostr's `LocalRelay`, found by the spike and fixed in our fork, [forks/nostr-sdk](../forks/README.md), used through `[patch.crates-io]`:
 
-- NIP-42 compares the AUTH `relay` tag with `ws://{bind address}`, which cannot be configured. Behind a public URL, authentication always fails. It needs a configurable public URL.
-- The query and write policies do not receive the authenticated pubkey, so reads cannot be limited to the author.
-- A client that disconnects without a close frame is logged at `ERROR` level, which floods the operator's logs. It should be a debug message.
+- NIP-42 compared the AUTH `relay` tag with `ws://{bind address}`, which cannot be configured, so authentication always failed behind a public URL. Fixed with `LocalRelayBuilderNip42::relay_url`, backported from upstream `master`, where it is not released yet.
+- The query and write policies did not receive the authenticated pubkey, so reads could not be limited to the author. They now do. A policy that answers `auth-required:` also makes the relay send a challenge, and a new `OnDemand` NIP-42 mode leaves the decision to the policies.
+- A client that disconnected without a close frame was logged at `ERROR` level, which flooded the operator's logs. It is now a debug message.
+
+The last two are still to propose upstream.
 
 In the spec, to propose upstream:
 
 - Where the DVM receives requests: its kind 10002 `read` relays, with an optional relay hint in the 31990.
+- How a client reads back its requests when the DVM's relay restricts them: after NIP-42 authentication.
 - What a cancellation that arrives after publication returns. Proposal: `error` with a message.
 - What happens to jobs missed during downtime. Proposal: `failed` with a `missed` message beyond a lateness threshold.
 - The meaning of `published` when only some relays accepted. Proposal: at least one, with counts in `message`.
@@ -475,4 +482,4 @@ In the spec, to propose upstream:
 2. **Reach** (done 2026-11-28): announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
 3. **Admin** (done 2026-11-28): NIP-98 login, sessions, admin API, NIP-86, then the SvelteKit app.
 4. **Hardening** (done 2026-11-28): per-requester quotas and error feedback caps, retention purge, metrics and health checks, Docker image, deploy examples.
-5. **Privacy upgrade**: the two `LocalRelay` changes in our fork, then author-only reads with NIP-42.
+5. **Privacy upgrade** (done 2026-11-28): the `LocalRelay` changes in our fork, then author-only reads with NIP-42.
