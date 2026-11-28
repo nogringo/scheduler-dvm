@@ -1,0 +1,414 @@
+# Scheduler DVM architecture
+
+Status: draft, 2026-11-28. Implements the [Scheduler DVM spec](https://openspecs.uid.ovh/spec/npub1kg4sdvz3l4fr99n2jdz2vdxe2mpacva87hkdetv76ywacsfq5leqquw5te/scheduler-dvm) (kinds 5905, 7000, 5 and 31990).
+
+## 1. Goal
+
+A scheduler DVM accepts a signed Nostr event and publishes it at a requested time. Its whole promise is reliability: a job that got an `OK true` is published on time, and a job that was cancelled is never published. Everything below follows from that promise, then from privacy, then from ease of self-hosting.
+
+## 2. Decisions
+
+| Decision | Why |
+|---|---|
+| The DVM runs its own relay, which is its inbox and its event store | A real `OK` (the job is on disk), no missed requests or cancellations, request metadata stays off public relays |
+| Public relays are listened to as a fallback inbox | Generic NIP-90 clients that ignore the DVM's relay list still work |
+| Anyone can schedule any signed event | The spec says so. The DVM never compares `signed_event.pubkey` with the requester |
+| Rust for the service, built on rust-nostr's `LocalRelay` | Ready-made embeddable relay, strong typing for the job state machine, one small binary |
+| SvelteKit admin (static adapter), embedded in the binary | The admin is a web UI. Small bundle to embed, little boilerplate for a handful of screens. One binary to deploy |
+| The admin shows job metadata only by default | Operating the service does not need the content. Revealing it is an explicit, audited action |
+| rust-nostr is forked to close the `LocalRelay` gaps (section 14) | No waiting on upstream. The changes can be proposed upstream later |
+| Abuse and timing defaults from section 8 | Confirmed as they are |
+
+The `LocalRelay` choices were validated by the spike in [spikes/local-relay](../spikes/local-relay/src/main.rs).
+
+## 3. Overview
+
+One process, one listening port, behind a TLS reverse proxy.
+
+```
+  Nostr clients                                  public relays
+       |  5905, kind 5, REQ                           |  5905, kind 5 (fallback)
+       v                                              v
++------+----------------------------------------------+---------------+
+|  HTTP front (axum)                           Public relay intake    |
+|    websocket upgrade ----+                          |               |
+|    NIP-11, NIP-86,       |                          |               |
+|    /admin, /api/admin,   v                          v               |
+|    /metrics          Inbox relay  --------->  Job validation        |
+|                     (LocalRelay)   policy          |               |
+|                          |                         | add_event     |
+|                          v                         v               |
+|                     Event store (LMDB) <-----------+               |
+|                          | save hook                               |
+|                          v                                         |
+|                     State store (SQLite) <---> Scheduler           |
+|                                                    |               |
+|                                                    v               |
+|                     Feedback (7000) <---------- Publisher ---------+--> target relays
++---------------------------------------------------------------------+
+```
+
+## 4. Components
+
+### 4.1 HTTP front
+
+A single axum server owns the port. It dispatches on the request:
+
+- `GET /` with `Upgrade: websocket`: axum does the handshake and hands the upgraded stream to `LocalRelay::take_connection`.
+- `GET /` with `Accept: application/nostr+json`: the NIP-11 document (name, description, DVM pubkey, supported NIPs, limits), with `Access-Control-Allow-Origin: *`.
+- `POST /` with `Content-Type: application/nostr+json+rpc`: the NIP-86 relay management API, authorized with NIP-98.
+- `GET /`: a short landing page that says what the service is, its npub, and how to use it.
+- `/admin/*`: the embedded admin app (static files).
+- `/api/admin/*`: the admin API (see 4.10).
+- `/healthz` and `/metrics`.
+
+The client address passed to the relay comes from `X-Forwarded-For` only when `trust_proxy_headers` is set.
+
+### 4.2 Inbox relay
+
+`LocalRelay` from nostr-sdk 0.45 (`local-relay` feature), configured with:
+
+- the LMDB store wrapped by `NotifyingDb` (4.5), so the state store hears about a request only after it is saved;
+- a write policy that accepts only kind 5905 events with `p` = DVM and kind 5 events with `p` = DVM and `k` = 5905. A 5905 is decrypted and validated (4.4) before the relay answers, so a bad job gets `OK false` with a clear message such as `invalid: schedule_at is in the past`;
+- a query policy that limits what can be read (section 7);
+- `max_event_size` raised to 256 KB (the default 64 KB is too small for long-form events).
+
+The library's order of operations is policy, duplicate check, save, `OK true`. An `OK true` therefore means the job is on disk.
+
+The DVM's own events (7000 feedback, kind 0, 10002, 31990) are inserted with `add_event`, which bypasses the write policy.
+
+### 4.3 Public relay intake
+
+A nostr-sdk client subscribes to the configured intake relays with `{"kinds":[5905,5],"#p":[<dvm>]}`. Each relay has a cursor stored in SQLite. On reconnect the subscription resumes with `since` = cursor minus a 10 minute margin. Relays that support NIP-77 are also reconciled with negentropy every 15 minutes, to catch events a websocket drop made us miss.
+
+Received events go through the same validation as the write policy, then into the event store with `add_event`. The source relay is recorded with the job, so its feedback is published there too. An empty intake list disables this component.
+
+### 4.4 Job validation
+
+One function, shared by the write policy and the intake, turns a 5905 into a `Job` or a rejection:
+
+1. `p` tag is the DVM, `encrypted` tag is present.
+2. The content decrypts with NIP-44 (DVM secret key, requester pubkey).
+3. The payload parses: `job_id`, `schedule_at`, `signed_event`, `relays`.
+4. `job_id` is 64 hex characters and not already used by this requester.
+5. `schedule_at` is no more than 60 seconds in the past and no more than `max_horizon` in the future.
+6. `signed_event` has a valid id and signature. Its author and kind are not checked: any signed event is accepted, including ephemeral events and gift wraps.
+7. `relays` holds 1 to `max_target_relays` valid relay URLs.
+8. The requester is not banned and is under its pending job quota.
+
+A kind 5 is accepted when every referenced 5905 that exists was written by the kind 5's author.
+
+When a request is rejected but its `job_id` could be read, a 7000 `error` is also published (rate limited), so clients that only watch feedback still learn about it.
+
+### 4.5 Storage
+
+Two stores in the data directory, each used for what it does well:
+
+- **Event store, LMDB** (`nostr-lmdb`): the relay's events. The 5905 requests stay encrypted at rest, so the scheduled content is never stored in clear. The store handles NIP-09 deletion itself, checking that the author matches.
+- **State store, SQLite** (sqlx, WAL mode, migrations): job state, delivery attempts, settings, bans, audit log, intake cursors. Metadata only, never the content.
+
+`NotifyingDb` wraps the LMDB store. When a save succeeds it updates the state store: a new 5905 inserts a `scheduled` row, a kind 5 cancels the referenced jobs. The two stores cannot share a transaction, so the event store is the source of truth for "this job exists" and a reconciliation runs at boot (section 6).
+
+Main tables:
+
+```
+jobs(
+  request_id   TEXT PRIMARY KEY,  -- 5905 event id
+  requester    TEXT NOT NULL,     -- 5905 author
+  job_id       TEXT NOT NULL,
+  schedule_at  INTEGER NOT NULL,
+  event_id     TEXT NOT NULL,     -- id of signed_event
+  event_kind   INTEGER NOT NULL,
+  event_author TEXT NOT NULL,
+  relays       TEXT NOT NULL,     -- JSON array
+  source       TEXT NOT NULL,     -- 'inbox' or an intake relay URL
+  state        TEXT NOT NULL,     -- scheduled | publishing | published | failed | cancelled
+  state_at     INTEGER NOT NULL,
+  published_at INTEGER,
+  last_error   TEXT,
+  received_at  INTEGER NOT NULL,
+  UNIQUE(requester, job_id)
+)
+INDEX jobs(state, schedule_at), jobs(requester)
+
+deliveries(request_id, relay, attempt, outcome, message, latency_ms, at)
+  -- outcome: accepted | rejected | unreachable | timeout
+settings(key PRIMARY KEY, value JSON)
+bans(kind, value, reason, at)          -- kind: pubkey | ip
+audit(at, admin, action, target, details)
+intake_cursors(relay PRIMARY KEY, last_seen)
+```
+
+Terminal jobs (published, failed, cancelled) are purged after `retention` (default 30 days): the 5905 and its 7000s from LMDB, the row from SQLite. Aggregated stats are kept.
+
+### 4.6 Scheduler
+
+The scheduler is driven by the state store, with no in-memory queue to keep in sync:
+
+1. Read the earliest `schedule_at` among `scheduled` jobs.
+2. Sleep until that time minus the prewarm delay (15 s), or until a new job arrives with an earlier time.
+3. Prewarm: load and decrypt the due jobs from LMDB, and ask the publisher to open connections to their target relays.
+4. At `schedule_at`, hand each job to the publisher.
+
+Many jobs land on round times (on the hour, at midnight), so publication runs with bounded concurrency (64 jobs at a time by default). The target precision is publication within one second of `schedule_at`.
+
+Jobs found overdue at boot (the DVM was down) are published at once if they are less than `max_lateness` late (default 1 hour). Older ones become `failed` with the message `missed: the DVM was offline at the scheduled time`. A post published days late can do more harm than good. Setting `max_lateness` to 0 always publishes.
+
+Time comes from the system clock (UTC). The host must run NTP. A `Clock` trait is injected so tests control time.
+
+### 4.7 Publisher
+
+1. Claim the job: `UPDATE jobs SET state='publishing' WHERE request_id=? AND state='scheduled'`. If no row changed, the job was cancelled in the meantime and nothing is sent.
+2. Send the signed event to every target relay in parallel, through a shared nostr-sdk relay pool. Connections to busy relays stay open, idle ones close.
+3. Record every attempt in `deliveries`.
+4. Once every relay has answered its first attempt (or after 10 seconds), set the job to `published` if at least one relay accepted, and publish the 7000 (`accepted by 3/4 relays`).
+5. Keep retrying the relays that did not accept, in the background.
+
+Relay answers are classified as follows:
+
+| Answer | Outcome |
+|---|---|
+| `OK true`, including `duplicate:` | accepted |
+| `OK false` with `invalid:`, `blocked:`, `pow:`, `restricted:`, `auth-required:` | rejected, no retry (the DVM cannot authenticate as the event's author) |
+| `OK false` with `rate-limited:` or `error:`, timeout, connection failure | retry |
+
+Retries happen at +10 s, +1 min, +5 min, +30 min and +2 h. A job with no accepting relay once every relay is rejected or out of retries becomes `failed`, with a 7000 that summarizes the reasons.
+
+Publishing is idempotent: a relay that already has the event answers `duplicate:`. Sending the same event twice after a crash is therefore harmless, which makes at-least-once delivery safe.
+
+### 4.8 Feedback
+
+Kind 7000 events follow the spec: authored by the DVM, no `p` tag, content encrypted with NIP-44 to the requester, `r` tag holding the `job_id`. They go to the inbox relay, and also to the source relay when the job came through the intake.
+
+Statuses sent:
+
+- `scheduled`: once the job is saved.
+- `published`: once a relay accepts it.
+- `failed`: when no relay accepts it, or the job is missed.
+- `cancelled`: when a kind 5 cancels it.
+- `error`: for an invalid request, or a cancellation that arrives after publication (`too late: already published`).
+
+### 4.9 Announcements
+
+At boot, and whenever the operator changes them, the DVM publishes to its own relay and to the configured announcement relays:
+
+- kind 0: profile (name, about, picture);
+- kind 10002: its inbox relays, its own relay first, then the intake relays, marked `read`. Clients that follow the outbox model then send their 5905s to the right place;
+- kind 31990 (NIP-89): `d`, `k` = 5905, `t` = scheduler.
+
+### 4.10 Admin
+
+**Login.** The operator signs in with a NIP-07 extension or a NIP-46 remote signer. For `nostrconnect://`, the relays are `wss://promenade.fiatjaf.com`, `wss://relay.ditto.pub` and `wss://relay.primal.net`. The login request is signed with NIP-98 (kind 27235). The server checks:
+
+- the pubkey is in `admins` from the static config;
+- `created_at` is within 60 seconds;
+- the URL matches `public_url`, and the method and the payload hash match;
+- the event id has not been seen before.
+
+It then sets an `HttpOnly`, `Secure`, `SameSite=Strict` session cookie (12 hours by default). Signing every API call through a NIP-46 signer would be too slow. Admins cannot be added from the UI, so a stolen session cannot create new admins.
+
+**NIP-86.** Implemented for standard relay management, so any NIP-86 tool works too: `supportedmethods`, `banpubkey`, `listbannedpubkeys`, `banevent`, `listbannedevents`, `blockip`, `unblockip`, `listblockedips`, `changerelayname`, `changerelaydescription`, `changerelayicon`. Every NIP-86 call is authorized with NIP-98.
+
+**Admin API** (JSON, session cookie):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/admin/overview` | health, pending count, next due job, recent failures, publication lateness |
+| `GET /api/admin/jobs` | job list, filtered by state, time range, requester or kind, with a cursor |
+| `GET /api/admin/jobs/{id}` | job metadata and its delivery timeline |
+| `POST /api/admin/jobs/{id}/reveal` | decrypts and returns the scheduled event. Audited. Disabled when `admin.allow_content_reveal = false` |
+| `POST /api/admin/jobs/{id}/cancel` | operator cancellation, with a 7000 `cancelled` (`cancelled by the operator`) |
+| `POST /api/admin/jobs/{id}/retry` | retries a failed job |
+| `GET /api/admin/relays` | target relay health: success rate, latency, last error |
+| `GET/PUT /api/admin/settings` | runtime settings (section 9) |
+| `GET /api/admin/audit` | admin actions |
+
+**Screens.** The app has six screens:
+
+- Overview;
+- Jobs, with a detail panel showing metadata, deliveries and the reveal button;
+- Target relays;
+- Moderation (bans);
+- Settings (limits, intake and announcement relays, retention, lateness, profile);
+- Audit log.
+
+The SvelteKit app is built with the static adapter into `admin/build`, which is embedded in the binary with `rust-embed`.
+
+## 5. Job lifecycle
+
+```
+              OK true (saved)
+                    |
+                    v
+             +-------------+   kind 5, operator cancel   +-----------+
+             |  scheduled  | --------------------------> | cancelled |
+             +-------------+                             +-----------+
+               |         |
+      due time |         | overdue by more than max_lateness
+               v         v
+      +------------+   +--------+
+      | publishing |-->| failed |   no relay accepted after all retries
+      +------------+   +--------+
+               |
+               | at least one relay accepted
+               v
+         +-----------+
+         | published |   other relays keep retrying in the background
+         +-----------+
+```
+
+Invalid requests never get a state: the relay rejects them before they are saved.
+
+## 6. Concurrency and crash safety
+
+**Cancel and publish race.** Both sides use a conditional update on the same row: the publisher sets `scheduled -> publishing`, the cancellation sets `scheduled -> cancelled`. SQLite serializes them, so exactly one wins. The publisher loads the event during prewarm, before it claims the job. If the kind 5 arrives first, the claim fails and nothing is sent. If the claim wins, the cancellation gets a 7000 `error` (`too late: already published`).
+
+**Crash points.**
+
+| Crash between | Recovery at boot |
+|---|---|
+| LMDB save of a 5905 and the SQLite insert | Reconciliation inserts every 5905 that has no row |
+| LMDB deletion (kind 5) and the SQLite cancel | Reconciliation cancels every `scheduled` row whose 5905 is deleted |
+| Claim (`publishing`) and the end of publishing | The job is published again. Relays deduplicate by event id |
+
+Reconciliation runs before the scheduler starts. A single instance runs per DVM key. Two instances sharing a key are not supported.
+
+## 7. Privacy
+
+- **Requests stay off public relays.** Clients that use the DVM's 10002 send their 5905s only to its relay. Public relays see neither the request nor the link between the requester and the DVM.
+- **Content is encrypted at rest.** It stays inside the 5905, encrypted to the DVM key. SQLite, the logs and the admin show metadata only. The key lives in a separate file, so a copy of the data directory alone does not reveal what is scheduled.
+- **Read restrictions on the inbox relay**, enforced by the query policy:
+  - kind 5905 and kind 5 only with an `authors` filter;
+  - kind 7000 only with an `#r` filter;
+  - kinds 0, 10002 and 31990 only from the DVM;
+  - everything else is refused with `restricted:`.
+
+  Without the pubkey or the `job_id`, nobody can list who uses the DVM. Today, anyone who knows a pubkey can still ask for its jobs. Restricting reads to the logged-in author needs the rust-nostr changes listed in section 14.
+- **Purge.** Terminal jobs are purged after the retention period.
+- **Optional proxy.** Publication can go through a SOCKS proxy (Tor), which nostr-sdk supports, so target relays do not see the DVM's address.
+
+## 8. Abuse limits
+
+Defaults, all editable from the admin except the event size:
+
+| Limit | Default |
+|---|---|
+| Max 5905 size | 256 KB |
+| Max horizon (`schedule_at` in the future) | 1 year |
+| Max target relays per job | 20 |
+| Max pending jobs per requester | 1,000 |
+| Job requests per requester | 60 per minute |
+| Events per connection | the library's limiter (60 per minute) |
+| `max_lateness` | 1 hour |
+| `retention` | 30 days |
+
+Bans by pubkey or IP come from NIP-86. Payment is out of scope for v1. A later version could add a NIP-90 `payment-required` step.
+
+## 9. Configuration
+
+Static config is a TOML file, overridable by environment variables. It covers what must not change from the UI:
+
+```toml
+listen = "127.0.0.1:7777"
+public_url = "wss://dvm.example.com"
+data_dir = "/var/lib/scheduler-dvm"
+secret_key_file = "/etc/scheduler-dvm/secret.key"
+admins = ["npub1..."]
+trust_proxy_headers = true
+
+[admin]
+allow_content_reveal = true
+session_hours = 12
+```
+
+Runtime settings live in SQLite and are edited from the admin:
+
+- limits;
+- intake relays and announcement relays (for example `wss://relay.primal.net` and `wss://relay.ditto.pub`);
+- retention and `max_lateness`;
+- the profile.
+
+The secret key is read from a file (mode 0600) or from the `SCHEDULER_DVM_SECRET_KEY` environment variable, and never shown in the UI.
+
+## 10. Observability
+
+Logs use `tracing` with structured fields, and never contain event content.
+
+Prometheus metrics:
+
+- `jobs_received_total{source,result}`
+- `jobs{state}`
+- `publish_lateness_seconds` (histogram of actual publication time minus `schedule_at`)
+- `relay_publish_total{relay,outcome}`
+- `intake_events_total{relay}`
+
+`/healthz` reports store access, scheduler liveness and clock sanity.
+
+## 11. Deployment
+
+- A static Linux binary (musl), and a multi-stage Docker image (Node build of the admin, then Cargo build).
+- A reverse proxy handles TLS and websocket upgrades, for example Caddy with `reverse_proxy 127.0.0.1:7777`.
+- Example systemd unit and Caddyfile go in `deploy/`.
+- Data directory contents:
+  - `lmdb/`
+  - `state.sqlite`
+  - the key file, ideally stored elsewhere.
+
+  Backups use LMDB's copy tool and SQLite's online backup.
+
+## 12. Code layout
+
+A single crate to start with, split into a workspace only if needed.
+
+```
+scheduler-dvm/
+  Cargo.toml
+  src/
+    main.rs          CLI: run, check-config, keygen
+    config.rs
+    http/            router, NIP-11, websocket upgrade, NIP-86, NIP-98, admin API, static files
+    relay/           LocalRelay setup, write policy, query policy, NotifyingDb
+    intake/          public relay subscriptions, cursors, negentropy catch-up
+    jobs/            payload parsing, validation, Job, state machine
+    store/           SQLite access and migrations
+    scheduler/       due loop, prewarm, lateness
+    publisher/       relay pool, delivery attempts, retries
+    feedback/        7000 building and routing
+    announce/        kinds 0, 10002, 31990
+    metrics.rs
+  admin/             SvelteKit app, built into admin/build and embedded
+  deploy/
+  docs/
+  spikes/
+```
+
+## 13. Testing
+
+- **Unit tests**: validation (every rejection case from the spike), relay answer classification, state transitions.
+- **Integration tests**: the DVM runs in process on an ephemeral port, and nostr-sdk `MockRelay` instances act as target relays that accept, reject, time out or are down. Time is controlled through the `Clock` trait.
+- **Race tests**: a cancellation sent at the scheduled time, many times in a row. The job must end up either `cancelled` with nothing published, or `published` with a "too late" error.
+- **Restart tests**: kill the process at each crash point from section 6, reopen the data directory and check the reconciliation.
+- **Admin API tests**: NIP-98 signed requests, including expired, replayed and wrong-URL ones.
+
+## 14. Known gaps
+
+In rust-nostr's `LocalRelay`, both found by the spike. We fix them in our fork, used through `[patch.crates-io]`:
+
+- NIP-42 compares the AUTH `relay` tag with `ws://{bind address}`, which cannot be configured. Behind a public URL, authentication always fails. It needs a configurable public URL.
+- The query and write policies do not receive the authenticated pubkey, so reads cannot be limited to the author.
+
+In the spec, to propose upstream:
+
+- Where the DVM receives requests: its kind 10002 `read` relays, with an optional relay hint in the 31990.
+- What a cancellation that arrives after publication returns. Proposal: `error` with a message.
+- What happens to jobs missed during downtime. Proposal: `failed` with a `missed` message beyond a lateness threshold.
+- The meaning of `published` when only some relays accepted. Proposal: at least one, with counts in `message`.
+- The example `relays` list contains `wss://nos.lol`, which is dead.
+
+## 15. Milestones
+
+1. **Core**: config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
+2. **Reach**: announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
+3. **Admin**: NIP-98 login, sessions, admin API, NIP-86, then the TypeScript app.
+4. **Hardening**: per-requester quotas, retention purge, metrics, Docker image, deploy examples.
+5. **Privacy upgrade**: the two `LocalRelay` changes in our fork, then author-only reads with NIP-42.
