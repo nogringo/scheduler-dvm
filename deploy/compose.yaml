@@ -1,0 +1,32 @@
+# docker compose -f deploy/compose.yaml up -d
+# First create the key: docker compose -f deploy/compose.yaml run --rm scheduler-dvm keygen --out /keys/secret.key
+services:
+  scheduler-dvm:
+    build: ..
+    restart: unless-stopped
+    environment:
+      SCHEDULER_DVM_PUBLIC_URL: wss://dvm.example.com
+      # Comma separated npubs allowed to sign in to /admin.
+      SCHEDULER_DVM_ADMINS: ""
+      SCHEDULER_DVM_TRUST_PROXY_HEADERS: "true"
+    volumes:
+      - data:/data
+      - keys:/keys
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DVM_DOMAIN: dvm.example.com
+      DVM_UPSTREAM: scheduler-dvm:7777
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+volumes:
+  data:
+  keys:
+  caddy:

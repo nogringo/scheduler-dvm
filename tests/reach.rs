@@ -1,11 +1,13 @@
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
 use nostr::prelude::*;
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
 use scheduler_dvm::announce::HANDLER_ID;
+use scheduler_dvm::clock::OffsetClock;
 use scheduler_dvm::settings::Settings;
 use scheduler_dvm::store::JobState;
 use serde_json::{Value, json};
@@ -184,6 +186,38 @@ async fn authenticates_to_relays_that_require_it() {
 
     let found = eventually(WAIT, || async { t.dvm.store.job(&request.id).await.unwrap().is_some() }).await;
     assert!(found);
+}
+
+/// A burst over the rate limit is not dropped: the extra requests wait and go through later.
+#[tokio::test]
+async fn defers_intake_requests_over_the_rate_limit() {
+    let (_public, public_url) = public_relay(false).await;
+    let clock = Arc::new(OffsetClock::default());
+    let t = TestDvm::start_with_clock(Settings { requests_per_minute: 2, ..listening_to(&public_url) }, clock.clone()).await;
+    let keys = Keys::generate();
+    let mut public = Client::connect(&public_url, t.pubkey(), keys.clone()).await;
+    let mut requests = Vec::new();
+    for i in 0..3 {
+        let p = payload(&new_job_id(), now() + 3600, &note(&keys, &format!("burst {i}")), &["wss://relay.primal.net"]);
+        let request = job_request(&keys, &t.pubkey(), &p);
+        assert!(public.publish(&request).await.0);
+        requests.push(request);
+    }
+    let scheduled = || async {
+        let mut n = 0;
+        for r in &requests {
+            if t.dvm.store.job(&r.id).await.unwrap().is_some() {
+                n += 1;
+            }
+        }
+        n
+    };
+
+    assert!(eventually(WAIT, || async { scheduled().await == 2 }).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(scheduled().await, 2, "the third request waits for the limit");
+    clock.advance(60_000);
+    assert!(eventually(WAIT, || async { scheduled().await == 3 }).await, "the deferred request was dropped");
 }
 
 /// Read only: subscribes and reconciles with a real public relay, publishes nothing.

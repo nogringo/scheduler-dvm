@@ -20,6 +20,9 @@ pub struct Config {
     pub admins: Vec<String>,
     #[serde(default)]
     pub trust_proxy_headers: bool,
+    /// Bearer token for `/metrics`. Without one, `/metrics` is not served.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
     #[serde(default)]
     pub admin: AdminConfig,
 }
@@ -61,13 +64,28 @@ impl Config {
         if let Ok(dir) = std::env::var("SCHEDULER_DVM_DATA_DIR") {
             self.data_dir = dir.into();
         }
+        if let Ok(admins) = std::env::var("SCHEDULER_DVM_ADMINS") {
+            self.admins = admins.split(',').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
+        }
+        if let Ok(trust) = std::env::var("SCHEDULER_DVM_TRUST_PROXY_HEADERS") {
+            self.trust_proxy_headers = trust.parse().context("SCHEDULER_DVM_TRUST_PROXY_HEADERS must be true or false")?;
+        }
+        if let Ok(token) = std::env::var("SCHEDULER_DVM_METRICS_TOKEN") {
+            self.metrics_token = Some(token).filter(|t| !t.is_empty());
+        }
         Ok(())
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.public_url.trim().is_empty() {
+            bail!("public_url is not set: put it in the config file or in SCHEDULER_DVM_PUBLIC_URL");
+        }
         RelayUrl::parse(&self.public_url)
             .with_context(|| format!("public_url is not a relay url: {}", self.public_url))?;
         self.admin_keys()?;
+        if self.metrics_token.as_ref().is_some_and(|t| t.len() < 16) {
+            bail!("metrics_token must have at least 16 characters");
+        }
         Ok(())
     }
 
@@ -128,6 +146,16 @@ mod tests {
         .unwrap();
         config.validate().unwrap();
         assert!(config.trust_proxy_headers);
+    }
+
+    #[test]
+    fn parses_the_deploy_examples() {
+        let systemd: Config = toml::from_str(include_str!("../deploy/systemd.toml")).unwrap();
+        systemd.validate().unwrap();
+        let mut docker: Config = toml::from_str(include_str!("../deploy/docker.toml")).unwrap();
+        assert!(docker.validate().is_err(), "the image must not run without a public url");
+        docker.public_url = "wss://dvm.example.com".into();
+        docker.validate().unwrap();
     }
 
     #[test]

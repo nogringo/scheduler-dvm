@@ -14,11 +14,13 @@
 	const groups: { title: string; intro: string; fields: Field[] }[] = [
 		{
 			title: 'Requests',
-			intro: 'What the DVM accepts. A request outside these limits gets an invalid answer.',
+			intro: 'What the DVM accepts. A request outside these limits is refused, with the reason.',
 			fields: [
 				{ key: 'max_horizon_secs', label: 'Furthest scheduling date', unit: 'days ahead', factor: 86400 },
 				{ key: 'past_grace_secs', label: 'Accepted delay for a time already passed', unit: 'seconds', factor: 1 },
-				{ key: 'max_target_relays', label: 'Target relays per job', unit: 'at most', factor: 1 }
+				{ key: 'max_target_relays', label: 'Target relays per job', unit: 'at most', factor: 1 },
+				{ key: 'max_pending_jobs', label: 'Pending jobs per requester', unit: 'at most', factor: 1, hint: '0 removes the limit.' },
+				{ key: 'requests_per_minute', label: 'Job requests per requester', unit: 'per minute', factor: 1, hint: 'Requests from public relays over the limit wait instead of being refused. 0 removes the limit.' }
 			]
 		},
 		{
@@ -41,6 +43,13 @@
 				{ key: 'intake_lookback_secs', label: 'Reconcile with negentropy over', unit: 'days', factor: 86400 },
 				{ key: 'negentropy_interval_secs', label: 'Reconcile every', unit: 'minutes', factor: 60 },
 				{ key: 'announce_interval_secs', label: 'Announce again every', unit: 'hours', factor: 3600 }
+			]
+		},
+		{
+			title: 'Retention',
+			intro: 'How long finished jobs stay in the stores. Totals remain on the board.',
+			fields: [
+				{ key: 'retention_secs', label: 'Keep published, failed and cancelled jobs for', unit: 'days', factor: 86400, hint: 'Then the request, its feedback and its delivery history are deleted. 0 keeps them forever.' }
 			]
 		}
 	];

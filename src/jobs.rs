@@ -62,7 +62,16 @@ impl Rejection {
         Self { prefix: MachineReadablePrefix::Blocked, message: message.into(), job_id: None }
     }
 
-    fn for_job(mut self, job_id: Option<&str>) -> Self {
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self { prefix: MachineReadablePrefix::RateLimited, message: message.into(), job_id: None }
+    }
+
+    /// A rate limit or an internal error: the same request may pass later.
+    pub fn is_transient(&self) -> bool {
+        matches!(self.prefix, MachineReadablePrefix::RateLimited | MachineReadablePrefix::Error)
+    }
+
+    pub(crate) fn for_job(mut self, job_id: Option<&str>) -> Self {
         self.job_id = job_id.filter(|id| is_job_id(id)).map(str::to_owned);
         self
     }

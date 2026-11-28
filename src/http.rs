@@ -8,13 +8,15 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use hyper_util::rt::TokioIo;
-use nostr::prelude::{PublicKey, ToBech32};
+use nostr::prelude::{EventId, PublicKey, ToBech32};
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::admin;
 use crate::context::Context;
+use crate::health::{SCHEDULER_STALL, SKEW_WARNING_SECS};
 use crate::relay::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE};
 use crate::settings::Profile;
 
@@ -28,6 +30,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root).post(rpc).options(preflight))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .nest("/api/admin", admin::router())
         .route("/admin", get(admin::admin_index))
         .route("/admin/", get(admin::admin_index))
@@ -156,9 +159,49 @@ async fn rpc(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
-    match sqlx::query("SELECT 1").execute(state.ctx.store.pool()).await {
-        Ok(_) => "ok".into_response(),
-        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("state store: {e}")).into_response(),
+    let ctx = &state.ctx;
+    let state_store = sqlx::query("SELECT 1").execute(ctx.store.pool()).await.map(|_| ()).map_err(|e| e.to_string());
+    let event_store = ctx.events.check_id(&EventId::from_byte_array([0; 32])).await.map(|_| ()).map_err(|e| e.to_string());
+    let since = ctx.health.since_heartbeat();
+    let scheduler = if since > SCHEDULER_STALL { Err(format!("no heartbeat for {} s", since.as_secs())) } else { Ok(()) };
+
+    let checks = [("state_store", state_store), ("event_store", event_store), ("scheduler", scheduler)];
+    let healthy = checks.iter().all(|(_, result)| result.is_ok());
+    let mut body = json!({ "status": if healthy { "ok" } else { "fail" }, "checks": {} });
+    for (name, result) in checks {
+        body["checks"][name] = json!(result.err().unwrap_or_else(|| "ok".into()));
+    }
+    if let Some((skew, samples)) = ctx.health.clock_skew() {
+        body["clock"] = json!({ "median_skew_secs": skew, "samples": samples });
+        if skew.abs() > SKEW_WARNING_SECS {
+            body["clock"]["warning"] = json!("recent requests are signed far from this host's time: check NTP");
+        }
+    }
+    let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, axum::Json(body)).into_response()
+}
+
+/// Served only when the config sets a token: relay names and job counts are not public.
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let ctx = &state.ctx;
+    let Some(token) = &ctx.metrics_token else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    // Compared through hashes, so the response time says nothing about the token.
+    if Sha256::digest(given) != Sha256::digest(token) {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+    }
+    match ctx.store.state_counts().await {
+        Ok(jobs) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], ctx.metrics.render(&jobs)).into_response(),
+        Err(e) => {
+            tracing::error!("cannot read job counts for /metrics: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 

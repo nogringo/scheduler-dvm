@@ -41,6 +41,8 @@ export interface Overview {
 	version: string;
 	uptime_secs: number;
 	jobs: Record<JobState, number>;
+	/** Finished jobs deleted after the retention period. */
+	purged: Record<'published' | 'failed' | 'cancelled', number>;
 	next_due: number | null;
 	lateness_ms: { count: number; p50: number | null; p95: number | null; max: number | null };
 	recent_failures: Job[];
@@ -86,6 +88,8 @@ export interface Settings {
 	max_horizon_secs: number;
 	past_grace_secs: number;
 	max_target_relays: number;
+	max_pending_jobs: number;
+	requests_per_minute: number;
 	allow_private_relays: boolean;
 	max_lateness_secs: number;
 	prewarm_secs: number;
@@ -94,6 +98,7 @@ export interface Settings {
 	attempt_timeout_ms: number;
 	retry_delays_ms: number[];
 	idle_connection_secs: number;
+	retention_secs: number;
 	intake_relays: string[];
 	announce_relays: string[];
 	intake_margin_secs: number;

@@ -1,0 +1,35 @@
+# Deploying the Scheduler DVM
+
+Two ways to run it: Docker Compose (the DVM and Caddy), or the binary under systemd behind Caddy. In both cases Caddy handles TLS and websocket upgrades.
+
+## Docker Compose
+
+1. In `compose.yaml`, set your domain in `SCHEDULER_DVM_PUBLIC_URL` and `DVM_DOMAIN`, and your npub in `SCHEDULER_DVM_ADMINS`.
+2. Create the DVM key. It lives in its own volume, apart from the data: `docker compose run --rm scheduler-dvm keygen --out /keys/secret.key`. The command prints the DVM's npub.
+3. Start everything: `docker compose up -d`.
+
+The image runs as a non-root user on a distroless base. The main static settings can come from `SCHEDULER_DVM_*` variables, listed at the top of `config.example.toml` in the repository root. For the others, mount your own file at `/etc/scheduler-dvm/config.toml`.
+
+## systemd
+
+1. Build the admin app (`npm ci && npm run build` in `admin/`), then the binary (`cargo build --release`). Copy `target/release/scheduler-dvm` to `/usr/local/bin/`.
+2. Copy `systemd.toml` to `/etc/scheduler-dvm/config.toml` and edit it.
+3. Create the key: `sudo scheduler-dvm keygen --out /etc/scheduler-dvm/secret.key`. It stays owned by root: systemd hands it to the service through `LoadCredential`.
+4. Copy `scheduler-dvm.service` to `/etc/systemd/system/`, then run `sudo systemctl enable --now scheduler-dvm`.
+5. Put Caddy in front with `Caddyfile` and your domain (`DVM_DOMAIN`).
+
+The service runs under a dynamic user with a read-only system, and keeps its data in `/var/lib/scheduler-dvm`.
+
+## Monitoring
+
+- `GET /healthz` answers 200 with a JSON report, or 503 when a store or the scheduler fails. It also gives the median gap between the host clock and the timestamps of recent requests, a hint that NTP is off.
+- `GET /metrics` serves Prometheus metrics once `metrics_token` (or `SCHEDULER_DVM_METRICS_TOKEN`) is set. Give Prometheus the token with `authorization: { credentials: <token> }`.
+
+## Backups
+
+The data directory holds `state.sqlite` (job state) and `lmdb/` (events). Back up `state.sqlite` first, then `lmdb/`: at boot the DVM trusts the event store and brings the job state in line with it.
+
+- `sqlite3 state.sqlite ".backup /backup/state.sqlite"`
+- `mdb_copy -c lmdb /backup/lmdb` (from the LMDB tools)
+
+Keep the secret key out of these backups and store it separately: without it, the backed up requests cannot be decrypted.

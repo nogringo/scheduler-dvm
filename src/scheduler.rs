@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
+use crate::health::Health;
 use crate::jobs::{self, Job};
 use crate::lifecycle::{self, CancelOrigin, MISSED};
 use crate::publisher::Publisher;
@@ -27,6 +28,7 @@ pub struct Scheduler {
     pub publisher: Arc<Publisher>,
     pub feedback: Feedback,
     pub wake: Arc<Notify>,
+    pub health: Arc<Health>,
 }
 
 impl Scheduler {
@@ -35,6 +37,7 @@ impl Scheduler {
         // concurrent kind 5 either win the claim or arrive too late, never half-way.
         let mut ready: HashMap<EventId, Job> = HashMap::new();
         loop {
+            self.health.beat();
             if let Err(e) = self.tick(&mut ready).await {
                 tracing::error!("scheduler tick failed: {e:#}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -53,6 +56,7 @@ impl Scheduler {
             let now = self.clock.now();
             let due = self.store.due(now, BATCH).await?;
             for row in &due {
+                self.health.beat();
                 let job = ready.remove(&row.request_id);
                 self.dispatch(row, job, now, settings.max_lateness_secs).await?;
             }

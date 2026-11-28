@@ -1,0 +1,9 @@
+# Config baked into the Docker image. SCHEDULER_DVM_* environment variables override it,
+# or mount your own file at /etc/scheduler-dvm/config.toml.
+
+listen = "0.0.0.0:7777"
+# Required: set SCHEDULER_DVM_PUBLIC_URL, for example wss://dvm.example.com.
+public_url = ""
+data_dir = "/data"
+# Create it with: docker compose run --rm scheduler-dvm keygen --out /keys/secret.key
+secret_key_file = "/keys/secret.key"

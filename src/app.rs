@@ -14,12 +14,16 @@ use crate::clock::SharedClock;
 use crate::config::Config;
 use crate::context::{self, Context};
 use crate::feedback::{self, Feedback, Status};
+use crate::health::Health;
 use crate::http::{self, AppState};
 use crate::intake::{Intake, IntakeSupervisor};
 use crate::jobs;
 use crate::lifecycle::{self, CancelOrigin};
+use crate::limits::{ErrorFeedbackLimiter, RateLimiter};
+use crate::metrics::Metrics;
 use crate::moderation::Bans;
 use crate::publisher::{Pool, Publisher, published_message};
+use crate::purge::Purger;
 use crate::relay::{self, NotifyingDb, SchedulerQueryPolicy, SchedulerWritePolicy, Sources};
 use crate::scheduler::Scheduler;
 use crate::settings::SharedSettings;
@@ -30,10 +34,16 @@ pub struct Dvm {
     pub addr: SocketAddr,
     pub store: Store,
     ctx: Arc<Context>,
+    purger: Arc<Purger>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Dvm {
+    /// Runs the retention purge now instead of waiting for the hourly round.
+    pub async fn purge_now(&self) -> anyhow::Result<usize> {
+        self.purger.purge().await
+    }
+
     pub async fn shutdown(mut self) {
         self.stop();
         self.store.close().await;
@@ -66,8 +76,11 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     let bans = Bans::load(&store).await?;
     let (feedback, feedback_rx) = Feedback::channel();
     let wake = Arc::new(Notify::new());
+    let metrics = Arc::new(Metrics::default());
+    let health = Arc::new(Health::default());
     let pool = Arc::new(Pool::new(settings.clone()));
-    let publisher = Publisher::new(pool.clone(), store.clone(), feedback.clone(), clock.clone(), settings.clone());
+    let publisher =
+        Publisher::new(pool.clone(), store.clone(), feedback.clone(), clock.clone(), settings.clone(), metrics.clone());
     let sources = Sources::default();
     let public_url = RelayUrl::parse(&config.public_url)?;
 
@@ -84,6 +97,10 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         settings: settings.clone(),
         feedback: feedback.clone(),
         bans: bans.clone(),
+        requests: Arc::new(RateLimiter::default()),
+        errors: Arc::new(ErrorFeedbackLimiter::default()),
+        metrics: metrics.clone(),
+        health: health.clone(),
     };
     let relay = relay::build(
         NotifyingDb {
@@ -119,9 +136,18 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
             publisher: publisher.clone(),
             feedback: feedback.clone(),
             wake,
+            health: health.clone(),
         }
         .run(),
     ));
+    let purger = Arc::new(Purger {
+        store: store.clone(),
+        events: events.clone(),
+        keys: keys.clone(),
+        clock: clock.clone(),
+        settings: settings.clone(),
+    });
+    tasks.push(tokio::spawn(purger.clone().run()));
 
     let intake = IntakeSupervisor::new(Intake {
         url: public_url.clone(),
@@ -159,6 +185,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         admins: config.admin_keys()?,
         admin: config.admin.clone(),
         trust_proxy_headers: config.trust_proxy_headers,
+        metrics_token: config.metrics_token.clone(),
         started_at: clock.now(),
         store: store.clone(),
         events: events.clone(),
@@ -170,6 +197,8 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         announce,
         clock: clock.clone(),
         replay: ReplayGuard::default(),
+        metrics,
+        health,
     });
     let npub = keys.public_key().to_bech32()?;
     let state = AppState { relay, ctx: ctx.clone() };
@@ -185,7 +214,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     }));
 
     tracing::info!("scheduler DVM {npub} listening on {addr}");
-    Ok(Dvm { keys, addr, store, ctx, tasks })
+    Ok(Dvm { keys, addr, store, ctx, purger, tasks })
 }
 
 /// The event store is the source of truth for "this job exists". Brings the state store

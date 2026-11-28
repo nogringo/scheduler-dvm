@@ -12,9 +12,11 @@ use crate::announce::parse_relays;
 use crate::clock::SharedClock;
 use crate::config::AdminConfig;
 use crate::feedback::Feedback;
+use crate::health::Health;
 use crate::intake::IntakeSupervisor;
 use crate::jobs::{self, Job};
 use crate::lifecycle::{self, CancelOrigin};
+use crate::metrics::Metrics;
 use crate::moderation::{Bans, Target};
 use crate::publisher::Publisher;
 use crate::settings::{Settings, SharedSettings};
@@ -29,6 +31,7 @@ pub struct Context {
     pub admins: Vec<PublicKey>,
     pub admin: AdminConfig,
     pub trust_proxy_headers: bool,
+    pub metrics_token: Option<String>,
     pub started_at: Timestamp,
     pub store: Store,
     pub events: Arc<dyn NostrDatabase>,
@@ -40,6 +43,8 @@ pub struct Context {
     pub announce: Arc<Notify>,
     pub clock: SharedClock,
     pub replay: ReplayGuard,
+    pub metrics: Arc<Metrics>,
+    pub health: Arc<Health>,
 }
 
 /// Settings that only take effect after a restart.
@@ -82,6 +87,13 @@ pub fn validate(settings: &Settings) -> Result<(), String> {
     }
     if settings.attempt_timeout_ms < 100 || settings.connect_timeout_ms < 100 {
         return Err("timeouts must be at least 100 ms".into());
+    }
+    // Background retries must be over, and a purged request sent again must be refused as past.
+    if settings.retention_secs != 0 && settings.retention_secs < 24 * 3600 {
+        return Err("retention must be 0 (keep forever) or at least 1 day".into());
+    }
+    if settings.retention_secs != 0 && settings.past_grace_secs >= settings.retention_secs {
+        return Err("the accepted delay for a past time must be shorter than the retention".into());
     }
     Ok(())
 }

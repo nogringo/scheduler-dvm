@@ -30,6 +30,8 @@ const FETCH: &str = "intake-fetch-";
 const FRAME_LIMIT: u64 = 60_000;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_REFUSED: usize = 100_000;
+const MAX_DEFERRED: usize = 10_000;
+const RETRY_DEFERRED: Duration = Duration::from_secs(2);
 
 /// Listens to one public relay as a fallback inbox. Requests go through the same
 /// validation as the inbox relay, then into the event store.
@@ -99,6 +101,15 @@ impl IntakeSupervisor {
     }
 }
 
+/// What a task remembers across reconnections.
+#[derive(Default)]
+struct Memory {
+    /// Refused for good, so negentropy does not fetch and refuse them every round.
+    refused: HashSet<EventId>,
+    /// Refused for now (rate limit, internal error), tried again shortly.
+    deferred: HashMap<EventId, Event>,
+}
+
 struct Session {
     ws: Ws,
     live: Filter,
@@ -110,12 +121,11 @@ struct Session {
 
 impl Intake {
     pub async fn run(self) {
-        // Remembered across reconnections, so negentropy does not fetch and refuse them every round.
-        let mut refused: HashSet<EventId> = HashSet::new();
+        let mut memory = Memory::default();
         let mut backoff = Duration::from_secs(1);
         loop {
             let started = Instant::now();
-            if let Err(e) = self.session(&mut refused).await {
+            if let Err(e) = self.session(&mut memory).await {
                 tracing::warn!("intake {}: {e:#}", self.url);
                 self.set_status(false, Some(format!("{e:#}")));
             }
@@ -134,7 +144,7 @@ impl Intake {
             .since(Timestamp::from_secs(since))
     }
 
-    async fn session(&self, refused: &mut HashSet<EventId>) -> anyhow::Result<()> {
+    async fn session(&self, memory: &mut Memory) -> anyhow::Result<()> {
         let settings = self.settings.get();
         let limit = Duration::from_millis(settings.connect_timeout_ms);
         let (ws, _) = timeout(limit, tokio_tungstenite::connect_async(self.url.as_str()))
@@ -149,8 +159,10 @@ impl Intake {
 
         let mut cursor_tick = interval(Duration::from_secs(60));
         let mut reconcile_tick = interval(Duration::from_secs(settings.negentropy_interval_secs.max(1)));
+        let mut retry_tick = interval(RETRY_DEFERRED);
         cursor_tick.tick().await;
         reconcile_tick.tick().await;
+        retry_tick.tick().await;
 
         loop {
             tokio::select! {
@@ -162,7 +174,12 @@ impl Intake {
                         Some(Ok(_)) => continue,
                     };
                     if let Ok(Value::Array(msg)) = serde_json::from_str::<Value>(&text) {
-                        self.handle(&mut s, &msg, refused).await?;
+                        self.handle(&mut s, &msg, memory).await?;
+                    }
+                }
+                _ = retry_tick.tick(), if !memory.deferred.is_empty() => {
+                    for (_, event) in std::mem::take(&mut memory.deferred) {
+                        self.ingest_event(event, memory).await;
                     }
                 }
                 _ = cursor_tick.tick(), if s.synced => self.save_cursor().await,
@@ -173,13 +190,13 @@ impl Intake {
         }
     }
 
-    async fn handle(&self, s: &mut Session, msg: &[Value], refused: &mut HashSet<EventId>) -> anyhow::Result<()> {
+    async fn handle(&self, s: &mut Session, msg: &[Value], memory: &mut Memory) -> anyhow::Result<()> {
         let verb = msg.first().and_then(Value::as_str).unwrap_or_default();
         let sub = msg.get(1).and_then(Value::as_str).unwrap_or_default();
         match verb {
             "EVENT" if sub == LIVE || sub.starts_with(FETCH) => {
                 if let Some(event) = msg.get(2) {
-                    self.ingest(event, refused).await;
+                    self.ingest(event, memory).await;
                 }
             }
             "EOSE" if sub == LIVE && !s.synced => {
@@ -207,7 +224,7 @@ impl Intake {
             "NEG-MSG" if sub == NEG => {
                 let payload = msg.get(2).and_then(Value::as_str).unwrap_or_default();
                 if let Some(reconciler) = s.reconciler.take() {
-                    s.reconciler = self.reconcile(s, reconciler, payload, refused).await?;
+                    s.reconciler = self.reconcile(s, reconciler, payload, &memory.refused).await?;
                 }
             }
             "NEG-ERR" if sub == NEG => {
@@ -220,13 +237,18 @@ impl Intake {
         Ok(())
     }
 
-    async fn ingest(&self, value: &Value, refused: &mut HashSet<EventId>) {
+    async fn ingest(&self, value: &Value, memory: &mut Memory) {
+        self.policy.metrics.intake_event(&self.url);
         let Ok(event) = serde_json::from_value::<Event>(value.clone()) else {
             return;
         };
-        if refused.contains(&event.id) || event.verify().is_err() {
+        if memory.refused.contains(&event.id) || event.verify().is_err() {
             return;
         }
+        self.ingest_event(event, memory).await;
+    }
+
+    async fn ingest_event(&self, event: Event, memory: &mut Memory) {
         // Already stored, or deleted by a cancellation.
         if !matches!(self.events.check_id(&event.id).await, Ok(DatabaseEventStatus::NotExistent)) {
             return;
@@ -240,12 +262,19 @@ impl Intake {
                 }
                 self.sources.lock().unwrap().remove(&id);
             }
+            Err(rejection) if rejection.is_transient() => {
+                tracing::debug!("intake {}: deferred {}: {}", self.url, event.id, rejection.message);
+                // Past this, negentropy fetches the request again in a later round.
+                if memory.deferred.len() < MAX_DEFERRED {
+                    memory.deferred.insert(event.id, event);
+                }
+            }
             Err(rejection) => {
                 tracing::debug!("intake {}: refused {}: {}", self.url, event.id, rejection.message);
-                if refused.len() >= MAX_REFUSED {
-                    refused.clear();
+                if memory.refused.len() >= MAX_REFUSED {
+                    memory.refused.clear();
                 }
-                refused.insert(event.id);
+                memory.refused.insert(event.id);
             }
         }
     }

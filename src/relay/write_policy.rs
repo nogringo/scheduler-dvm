@@ -9,7 +9,10 @@ use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
 
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
+use crate::health::Health;
 use crate::jobs::{self, Rejection};
+use crate::limits::{ErrorFeedbackLimiter, RateLimiter};
+use crate::metrics::Metrics;
 use crate::moderation::Bans;
 use crate::settings::SharedSettings;
 use crate::store::Store;
@@ -25,6 +28,10 @@ pub struct SchedulerWritePolicy {
     pub settings: SharedSettings,
     pub feedback: Feedback,
     pub bans: Bans,
+    pub requests: Arc<RateLimiter>,
+    pub errors: Arc<ErrorFeedbackLimiter>,
+    pub metrics: Arc<Metrics>,
+    pub health: Arc<Health>,
 }
 
 impl std::fmt::Debug for SchedulerWritePolicy {
@@ -58,18 +65,33 @@ impl SchedulerWritePolicy {
             Ok(DatabaseEventStatus::Deleted) => return Err(Rejection::blocked("this job was cancelled")),
             _ => {}
         }
-        let job = jobs::parse(&self.keys, event).map_err(|r| self.with_feedback(event, r, source))?;
-        jobs::check_limits(&job, self.clock.now(), &self.settings.get())
-            .map_err(|r| self.with_feedback(event, r, source))?;
-        match self.store.job_id_taken(&job.requester, &job.job_id).await {
-            // No feedback: it would land on the existing job's status.
-            Ok(true) => Err(Rejection::invalid("job_id already used")),
-            Ok(false) => Ok(()),
-            Err(e) => {
-                tracing::error!("cannot check job_id: {e:#}");
-                Err(Rejection { prefix: MachineReadablePrefix::Error, message: "internal error".into(), job_id: None })
-            }
+        let result = self.check_new_job(event, source).await;
+        self.metrics.job_received(source, &result);
+        // Intake events can be days old; inbox requests are signed right before they are sent.
+        if source.is_none() && result.is_ok() {
+            self.health.record_skew(self.clock.now().as_secs() as i64 - event.created_at.as_secs() as i64);
         }
+        result
+    }
+
+    async fn check_new_job(&self, event: &Event, source: Option<&RelayUrl>) -> Result<(), Rejection> {
+        let settings = self.settings.get();
+        let per_minute = settings.requests_per_minute;
+        if !self.requests.allow(&event.pubkey, per_minute, self.clock.now_ms()) {
+            return Err(Rejection::rate_limited(format!("at most {per_minute} job requests per minute")));
+        }
+        let job = jobs::parse(&self.keys, event).map_err(|r| self.with_feedback(event, r, source))?;
+        jobs::check_limits(&job, self.clock.now(), &settings).map_err(|r| self.with_feedback(event, r, source))?;
+        // No feedback: it would land on the existing job's status.
+        if self.store.job_id_taken(&job.requester, &job.job_id).await.map_err(internal)? {
+            return Err(Rejection::invalid("job_id already used"));
+        }
+        let max = settings.max_pending_jobs;
+        if max > 0 && self.store.pending_jobs(&job.requester).await.map_err(internal)? >= max {
+            let rejection = Rejection::blocked(format!("too many pending jobs, at most {max} per requester"));
+            return Err(self.with_feedback(event, rejection.for_job(Some(&job.job_id)), source));
+        }
+        Ok(())
     }
 
     async fn check_deletion(&self, event: &Event) -> Result<(), Rejection> {
@@ -93,7 +115,9 @@ impl SchedulerWritePolicy {
 
     /// Clients that only watch 7000 events learn about the rejection too.
     fn with_feedback(&self, event: &Event, rejection: Rejection, source: Option<&RelayUrl>) -> Rejection {
-        if let Some(job_id) = &rejection.job_id {
+        if let Some(job_id) = &rejection.job_id
+            && self.errors.allow(&event.pubkey, self.clock.now_ms())
+        {
             let text = format!("{}: {}", rejection.prefix, rejection.message);
             self.feedback.send_via(source.cloned(), event.pubkey, job_id, Status::Error, Some(text));
         }
@@ -117,4 +141,9 @@ impl WritePolicy for SchedulerWritePolicy {
             }
         })
     }
+}
+
+fn internal(e: anyhow::Error) -> Rejection {
+    tracing::error!("cannot check a job request: {e:#}");
+    Rejection { prefix: MachineReadablePrefix::Error, message: "internal error".into(), job_id: None }
 }

@@ -1,0 +1,10 @@
+.git
+target
+data
+spikes
+docs
+*.key
+config.toml
+admin/node_modules
+admin/build
+admin/.svelte-kit

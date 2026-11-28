@@ -166,6 +166,7 @@ pub fn test_config(dir: &Path, listen: SocketAddr) -> Config {
         secret_key_file: None,
         admins: vec![],
         trust_proxy_headers: false,
+        metrics_token: None,
         admin: AdminConfig::default(),
     }
 }

@@ -169,6 +169,16 @@ impl Store {
         Ok(row.is_some())
     }
 
+    /// Jobs not yet handed to the publisher, or still in their publication.
+    pub async fn pending_jobs(&self, requester: &PublicKey) -> anyhow::Result<u64> {
+        let count: i64 = sqlx::query("SELECT COUNT(*) FROM jobs WHERE requester = ? AND state IN ('scheduled', 'publishing')")
+            .bind(requester.to_hex())
+            .fetch_one(&self.pool)
+            .await?
+            .try_get(0)?;
+        Ok(count as u64)
+    }
+
     pub async fn job(&self, request_id: &EventId) -> anyhow::Result<Option<JobRow>> {
         sqlx::query(concat!("SELECT ", columns!(), " FROM jobs WHERE request_id = ?"))
             .bind(request_id.to_hex())
@@ -593,6 +603,58 @@ impl Store {
                     last_error: row.try_get("last_error")?,
                 })
             })
+            .collect()
+    }
+
+    /// Finished jobs whose state and scheduled time are both older than `cutoff`, oldest first.
+    pub async fn purgeable(&self, cutoff: Timestamp, limit: u32) -> anyhow::Result<Vec<JobRow>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM jobs WHERE state IN ('published', 'failed', 'cancelled') AND MAX(state_at, schedule_at) < ? \
+             ORDER BY state_at LIMIT ?"
+        ))
+        .bind(cutoff.as_secs() as i64)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(job_row)
+        .collect()
+    }
+
+    /// Deletes the row (and its deliveries) if it is still in `state`, and counts it in the purge totals.
+    pub async fn delete_job(&self, request_id: &EventId, state: JobState) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query("DELETE FROM jobs WHERE request_id = ? AND state = ?")
+            .bind(request_id.to_hex())
+            .bind(state.as_str())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if deleted == 1 {
+            sqlx::query(
+                "INSERT INTO purged_jobs (state, count) VALUES (?, 1) \
+                 ON CONFLICT (state) DO UPDATE SET count = count + 1",
+            )
+            .bind(state.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted == 1)
+    }
+
+    /// Whether any requester has a job with this id.
+    pub async fn job_id_in_use(&self, job_id: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM jobs WHERE job_id = ? LIMIT 1").bind(job_id).fetch_optional(&self.pool).await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn purged_counts(&self) -> anyhow::Result<Vec<(JobState, u64)>> {
+        let rows = sqlx::query("SELECT state, count FROM purged_jobs").fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get::<String, _>(0)?.parse()?, row.try_get::<i64, _>(1)? as u64)))
             .collect()
     }
 

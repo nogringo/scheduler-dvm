@@ -9,6 +9,10 @@ pub struct Settings {
     pub max_horizon_secs: u64,
     pub past_grace_secs: u64,
     pub max_target_relays: usize,
+    /// Jobs a requester can have waiting for publication. 0 disables the limit.
+    pub max_pending_jobs: u64,
+    /// Job requests a requester can send per minute, in bursts up to this number. 0 disables the limit.
+    pub requests_per_minute: u32,
     /// Target relays resolving to private, loopback or link-local addresses are refused unless set (SSRF).
     pub allow_private_relays: bool,
     /// 0 publishes overdue jobs whatever their lateness.
@@ -19,6 +23,8 @@ pub struct Settings {
     pub attempt_timeout_ms: u64,
     pub retry_delays_ms: Vec<u64>,
     pub idle_connection_secs: u64,
+    /// How long finished jobs (published, failed, cancelled) are kept. 0 keeps them forever.
+    pub retention_secs: u64,
     /// Public relays listened to as a fallback inbox.
     pub intake_relays: Vec<String>,
     /// Where the kinds 0, 10002 and 31990 are published.
@@ -56,6 +62,8 @@ impl Default for Settings {
             max_horizon_secs: 365 * 24 * 3600,
             past_grace_secs: 60,
             max_target_relays: 20,
+            max_pending_jobs: 1_000,
+            requests_per_minute: 60,
             allow_private_relays: false,
             max_lateness_secs: 3600,
             prewarm_secs: 15,
@@ -64,6 +72,7 @@ impl Default for Settings {
             attempt_timeout_ms: 10_000,
             retry_delays_ms: vec![10_000, 60_000, 300_000, 1_800_000, 7_200_000],
             idle_connection_secs: 300,
+            retention_secs: 30 * 24 * 3600,
             intake_relays: default_relays(),
             announce_relays: default_relays(),
             intake_margin_secs: 600,

@@ -60,7 +60,7 @@ A single axum server owns the port. It dispatches on the request:
 - `GET /`: a short landing page that says what the service is, its npub, and how to use it.
 - `/admin/*`: the embedded admin app (static files).
 - `/api/admin/*`: the admin API (see 4.10).
-- `/healthz` and `/metrics`.
+- `/healthz` and `/metrics` (section 10).
 
 The client address passed to the relay comes from `X-Forwarded-For` only when `trust_proxy_headers` is set.
 
@@ -86,24 +86,29 @@ One task per configured intake relay subscribes with `{"kinds":[5905,5],"#p":[<d
 - **NIP-42.** When a relay asks for authentication, the task answers with the DVM's key, then subscribes again.
 - **Reconnection.** Exponential backoff from 1 second to 1 minute.
 
-Received events go through the same validation as the write policy, then into the event store with `add_event`. The source relay is recorded with the job, so its feedback is published there too. An `error` for a request refused on an intake relay goes to that relay. The intake list is read at boot: changing it takes a restart until the admin (milestone 3) restarts the tasks. An empty list disables this component.
+Received events go through the same validation as the write policy, then into the event store with `add_event`. The source relay is recorded with the job, so its feedback is published there too. An `error` for a request refused on an intake relay goes to that relay.
+
+A request refused for a passing reason (the requester's rate limit, an internal error) is kept in memory and tried again every 2 seconds, since its author never sees the `OK` and cannot retry. Past 10,000 such requests, the extra ones wait for the next negentropy round. A request refused for good is remembered and not fetched again.
+
+Changing the list from the admin starts and stops the tasks at once. An empty list disables this component.
 
 ### 4.4 Job validation
 
 One function, shared by the write policy and the intake, turns a 5905 into a `Job` or a rejection:
 
-1. `p` tag is the DVM, `encrypted` tag is present.
-2. The content decrypts with NIP-44 (DVM secret key, requester pubkey).
-3. The payload parses: `job_id`, `schedule_at`, `signed_event`, `relays`.
-4. `job_id` is 64 hex characters and not already used by this requester.
-5. `schedule_at` is no more than 60 seconds in the past and no more than `max_horizon` in the future.
-6. `signed_event` has a valid id and signature. Its author and kind are not checked: any signed event is accepted, including ephemeral events and gift wraps.
-7. `relays` holds 1 to `max_target_relays` valid relay URLs.
-8. The requester is not banned and is under its pending job quota.
+1. The requester is not banned, the `p` tag is the DVM and the `encrypted` tag is present.
+2. The requester is under `requests_per_minute` (a token bucket per pubkey, bursts up to the same number). This is checked before decrypting, so a flood costs little. Answer: `rate-limited:`.
+3. The content decrypts with NIP-44 (DVM secret key, requester pubkey).
+4. The payload parses: `job_id`, `schedule_at`, `signed_event`, `relays`.
+5. `job_id` is 64 hex characters and not already used by this requester.
+6. `schedule_at` is no more than 60 seconds in the past and no more than `max_horizon` in the future.
+7. `signed_event` has a valid id and signature. Its author and kind are not checked: any signed event is accepted, including ephemeral events and gift wraps.
+8. `relays` holds 1 to `max_target_relays` valid relay URLs.
+9. The requester has fewer than `max_pending_jobs` jobs `scheduled` or `publishing`. Answer: `blocked:`, since retrying soon would not help. Two requests arriving at the same moment can both pass the count, so the quota can be exceeded by a few jobs.
 
 A kind 5 is accepted when every referenced 5905 that exists was written by the kind 5's author.
 
-When a request is rejected but its `job_id` could be read, a 7000 `error` is also published (rate limited), so clients that only watch feedback still learn about it.
+When a request is rejected but its `job_id` could be read, a 7000 `error` is also published, so clients that only watch feedback still learn about it. These are capped at 10 per minute per requester and 300 per minute in total: refused requests must not turn the DVM into a spammer on its intake relays.
 
 ### 4.5 Storage
 
@@ -140,12 +145,20 @@ INDEX jobs(state, schedule_at), jobs(requester)
 deliveries(request_id, relay, attempt, outcome, message, latency_ms, at)
   -- outcome: accepted | rejected | unreachable | timeout
 settings(key PRIMARY KEY, value JSON)
-bans(kind, value, reason, at)          -- kind: pubkey | ip
+bans(kind, value, reason, at)          -- kind: pubkey | event | ip
 audit(at, admin, action, target, details)
 intake_cursors(relay PRIMARY KEY, last_seen)
+purged_jobs(state PRIMARY KEY, count)  -- totals of the retention purge
 ```
 
-Terminal jobs (published, failed, cancelled) are purged after `retention` (default 30 days): the 5905 and its 7000s from LMDB, the row from SQLite. Aggregated stats are kept.
+**Retention purge.** Every hour, finished jobs (published, failed, cancelled) whose last state change and `schedule_at` are both older than `retention_secs` (default 30 days, 0 keeps everything) are removed:
+
+1. From LMDB: the job's 7000s, then the 5905. A `job_id` is only unique per requester, so only the 7000s that decrypt with this requester's key are taken.
+2. From SQLite: the row, with its deliveries, while `purged_jobs` counts it.
+
+LMDB goes first: a row without its request is harmless, while a request without its row would be scheduled again by the boot reconciliation. Requiring `schedule_at` to be old too is what keeps a purged job from coming back: a copy of its request sent again is refused as past. Retention is therefore at least 1 day and longer than the past grace period.
+
+The same round deletes the kind 5 events older than the retention. The deletion marks they left in LMDB stay, so a cancelled request still cannot be saved again. It also deletes the old 7000s whose `job_id` no job uses any more, mostly `error`s for refused requests. The board shows the purged totals next to the live counts.
 
 ### 4.6 Scheduler
 
@@ -228,7 +241,7 @@ It then sets an `HttpOnly`, `SameSite=Strict` session cookie (`Secure` when the 
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/admin/login`, `POST /api/admin/logout`, `GET /api/admin/me` | session |
-| `GET /api/admin/overview` | job counts, next due job, publication lateness over 24 hours (p50, p95, max, in ms), recent failures, intake relay status |
+| `GET /api/admin/overview` | job counts and purged totals, next due job, publication lateness over 24 hours (p50, p95, max, in ms), recent failures, intake relay status |
 | `GET /api/admin/jobs` | job list, filtered by state, requester or kind, with a keyset cursor |
 | `GET /api/admin/jobs/{id}` | job metadata and its delivery timeline |
 | `POST /api/admin/jobs/{id}/reveal` | decrypts and returns the scheduled event. Audited. Disabled when `admin.allow_content_reveal = false` |
@@ -303,24 +316,28 @@ Reconciliation runs before the scheduler starts. A single instance runs per DVM 
   - everything else is refused with `restricted:`.
 
   Without the pubkey or the `job_id`, nobody can list who uses the DVM. Today, anyone who knows a pubkey can still ask for its jobs. Restricting reads to the logged-in author needs the rust-nostr changes listed in section 14.
-- **Purge.** Terminal jobs are purged after the retention period.
+- **Purge.** Terminal jobs are purged after the retention period (4.5).
+- **Metrics stay private.** `/metrics` names the target relays requesters chose, so it is only served with a bearer token set in the static config.
 - **Optional proxy.** Publication can go through a SOCKS proxy (Tor), which nostr-sdk supports, so target relays do not see the DVM's address.
 
 ## 8. Abuse limits
 
-Defaults, all editable from the admin except the event size:
+Defaults, all editable from the admin except the event size and the `error` caps:
 
 | Limit | Default |
 |---|---|
 | Max 5905 size | 256 KB |
 | Max horizon (`schedule_at` in the future) | 1 year |
 | Max target relays per job | 20 |
-| Max pending jobs per requester | 1,000 |
-| Job requests per requester | 60 per minute |
+| Max pending jobs per requester (`max_pending_jobs`) | 1,000 |
+| Job requests per requester (`requests_per_minute`) | 60 per minute |
+| 7000 `error` for refused requests | 10 per minute per requester, 300 per minute in total |
 | Events per connection | the library's limiter (60 per minute) |
 | `max_lateness` | 1 hour |
 | `retention` | 30 days |
 | Target relays on private, loopback or link-local addresses | refused (`allow_private_relays = false`) |
+
+Setting `max_pending_jobs` or `requests_per_minute` to 0 removes that limit. Pubkeys cost nothing, so the per-requester limits slow down a careless or greedy client, not a determined attacker: the per-connection limiter and IP blocks are the answer there.
 
 Anyone can make the DVM open a connection to a URL of their choice, so private targets are refused twice: a URL naming `localhost` or a private address is rejected on arrival with an `invalid:` answer, and the publisher only connects to the public addresses a hostname resolves to.
 
@@ -337,11 +354,14 @@ data_dir = "/var/lib/scheduler-dvm"
 secret_key_file = "/etc/scheduler-dvm/secret.key"
 admins = ["npub1..."]
 trust_proxy_headers = true
+metrics_token = "..."   # optional, serves /metrics to this bearer token
 
 [admin]
 allow_content_reveal = true
 session_hours = 12
 ```
+
+Environment variables override `listen`, `public_url`, `data_dir`, `admins` (comma separated), `trust_proxy_headers` and `metrics_token`, all prefixed with `SCHEDULER_DVM_`. That is enough to run the Docker image without writing a file.
 
 Runtime settings live in SQLite and are edited from the admin:
 
@@ -356,27 +376,34 @@ The secret key is read from a file (mode 0600) or from the `SCHEDULER_DVM_SECRET
 
 Logs use `tracing` with structured fields, and never contain event content.
 
-Prometheus metrics:
+Prometheus metrics, on `/metrics` with `Authorization: Bearer <metrics_token>`. Without a token in the config, `/metrics` answers 404. All names start with `scheduler_dvm_`:
 
-- `jobs_received_total{source,result}`
-- `jobs{state}`
+- `build_info{version}`
+- `jobs_received_total{source,result}`: `source` is `inbox` or the intake relay, `result` is `accepted`, `invalid`, `blocked`, `rate_limited` or `error`
+- `jobs{state}`, read from SQLite at scrape time
 - `publish_lateness_seconds` (histogram of actual publication time minus `schedule_at`)
-- `relay_publish_total{relay,outcome}`
+- `relay_publish_total{relay,outcome}`: requesters choose the relays, so past 200 of them the others share `relay="other"`
 - `intake_events_total{relay}`
 
-`/healthz` reports store access, scheduler liveness and clock sanity.
+Counters live in memory and restart from zero with the process, as Prometheus expects.
+
+`/healthz` answers JSON, with 503 when a check fails:
+
+- `state_store` and `event_store`: a read from SQLite and from LMDB;
+- `scheduler`: the loop beats at every round and for every job it hands out, and fails after 3 minutes of silence;
+- `clock`: the median of our time minus the `created_at` of the last 25 requests accepted on the inbox, shown from 5 requests, with a warning beyond 2 minutes. Clients sign right before sending, so a large median points at the host's NTP. Anyone can send odd timestamps, so this never fails the check.
 
 ## 11. Deployment
 
-- A static Linux binary (musl), and a multi-stage Docker image (Node build of the admin, then Cargo build).
+- A multi-stage `Dockerfile`: Node builds the admin, Rust on Alpine builds a static musl binary, and the image is distroless and runs as a non-root user. `/data` and `/keys` are separate volumes, so a copy of the data does not carry the key.
 - A reverse proxy handles TLS and websocket upgrades, for example Caddy with `reverse_proxy 127.0.0.1:7777`.
-- Example systemd unit and Caddyfile go in `deploy/`.
+- `deploy/` holds a Compose file (the DVM and Caddy), a hardened systemd unit (dynamic user, key passed with `LoadCredential`), a Caddyfile, a config for each, and a README with the steps.
 - Data directory contents:
   - `lmdb/`
   - `state.sqlite`
   - the key file, ideally stored elsewhere.
 
-  Backups use LMDB's copy tool and SQLite's online backup.
+  Backups use SQLite's online backup, then LMDB's copy tool, in that order: at boot the event store wins, and the reconciliation brings the job state in line with it.
 
 ## 12. Code layout
 
@@ -396,6 +423,10 @@ scheduler-dvm/
     admin/           NIP-98 login, sessions, admin API, NIP-86, embedded app
     context.rs       what the admin and NIP-86 act on: live settings, bans, cancel, retry, reveal
     moderation.rs    in-memory ban sets read on every event
+    limits.rs        per-requester token buckets, error feedback caps
+    metrics.rs       Prometheus counters and text rendering
+    health.rs        scheduler heartbeat, clock skew samples
+    purge.rs         retention purge
     relay/           LocalRelay setup, write policy, query policy, NotifyingDb
     jobs.rs          payload parsing and validation
     lifecycle.rs     cancellation, shared by the save hook, the scheduler and boot
@@ -408,7 +439,8 @@ scheduler-dvm/
     announce.rs      kinds 0, 10002, 31990
   tests/             integration tests (in process, and the real binary for restarts)
   admin/             SvelteKit app (npm run build), built into admin/build and embedded
-  deploy/
+  Dockerfile
+  deploy/            Compose, systemd, Caddy, configs
   docs/
   spikes/
 ```
@@ -442,5 +474,5 @@ In the spec, to propose upstream:
 1. **Core** (done 2026-11-28): config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
 2. **Reach** (done 2026-11-28): announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
 3. **Admin** (done 2026-11-28): NIP-98 login, sessions, admin API, NIP-86, then the SvelteKit app.
-4. **Hardening**: per-requester quotas, retention purge, metrics, Docker image, deploy examples.
+4. **Hardening** (done 2026-11-28): per-requester quotas and error feedback caps, retention purge, metrics and health checks, Docker image, deploy examples.
 5. **Privacy upgrade**: the two `LocalRelay` changes in our fork, then author-only reads with NIP-42.

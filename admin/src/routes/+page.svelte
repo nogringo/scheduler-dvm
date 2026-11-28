@@ -30,6 +30,7 @@
 
 	const jobLink = (id: string) => `${resolve('/jobs')}?job=${id}`;
 	const states = ['scheduled', 'publishing', 'published', 'failed', 'cancelled'] as const;
+	const purged = $derived(overview ? overview.purged.published + overview.purged.failed + overview.purged.cancelled : 0);
 </script>
 
 <main class="page">
@@ -89,6 +90,13 @@
 						<dd class="num"><a href={`${resolve('/jobs')}?state=${s}`}>{overview.jobs[s]}</a></dd>
 					{/each}
 				</dl>
+				{#if overview && purged > 0}
+					<p class="muted">
+						Plus <span class="num">{purged}</span> finished jobs purged after the retention period:
+						<span class="num">{overview.purged.published}</span> published, <span class="num">{overview.purged.failed}</span> failed,
+						<span class="num">{overview.purged.cancelled}</span> cancelled.
+					</p>
+				{/if}
 			</section>
 
 			<section>

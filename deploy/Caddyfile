@@ -1,0 +1,5 @@
+# TLS and websocket upgrades for the DVM. Caddy sets X-Forwarded-For, so set
+# trust_proxy_headers = true in the DVM config.
+{$DVM_DOMAIN:dvm.example.com} {
+	reverse_proxy {$DVM_UPSTREAM:127.0.0.1:7777}
+}

@@ -79,6 +79,10 @@ pub async fn overview(State(state): State<AppState>, _admin: Admin) -> Result<Js
     for (job_state, count) in ctx.store.state_counts().await? {
         counts[job_state.as_str()] = json!(count);
     }
+    let mut purged = json!({ "published": 0, "failed": 0, "cancelled": 0 });
+    for (job_state, count) in ctx.store.purged_counts().await? {
+        purged[job_state.as_str()] = json!(count);
+    }
     let lateness = ctx.store.lateness_since(Timestamp::from_secs(now.as_secs() - DAY)).await?;
     let failures = ctx.store.recent_failures(10).await?;
     let mut intake = Vec::new();
@@ -98,6 +102,7 @@ pub async fn overview(State(state): State<AppState>, _admin: Admin) -> Result<Js
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": now.as_secs().saturating_sub(ctx.started_at.as_secs()),
         "jobs": counts,
+        "purged": purged,
         "next_due": ctx.store.next_due().await?.map(|t| t.as_secs()),
         "lateness_ms": {
             "count": lateness.len(),

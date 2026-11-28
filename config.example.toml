@@ -1,5 +1,6 @@
 # Copy to config.toml. Environment variables override these values:
-# SCHEDULER_DVM_LISTEN, SCHEDULER_DVM_PUBLIC_URL, SCHEDULER_DVM_DATA_DIR, SCHEDULER_DVM_SECRET_KEY.
+# SCHEDULER_DVM_LISTEN, SCHEDULER_DVM_PUBLIC_URL, SCHEDULER_DVM_DATA_DIR, SCHEDULER_DVM_SECRET_KEY,
+# SCHEDULER_DVM_ADMINS (comma separated), SCHEDULER_DVM_TRUST_PROXY_HEADERS, SCHEDULER_DVM_METRICS_TOKEN.
 
 listen = "127.0.0.1:7777"
 public_url = "wss://dvm.example.com"
@@ -10,3 +11,6 @@ secret_key_file = "./secret.key"
 
 # Set when a reverse proxy in front of the DVM adds X-Forwarded-For.
 trust_proxy_headers = false
+
+# Serves /metrics to clients that send this bearer token. Without it, /metrics answers 404.
+# metrics_token = "at least 16 random characters"

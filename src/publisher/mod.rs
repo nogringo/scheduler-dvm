@@ -12,6 +12,7 @@ pub use self::pool::Pool;
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
 use crate::jobs::Job;
+use crate::metrics::Metrics;
 use crate::settings::SharedSettings;
 use crate::store::Store;
 
@@ -27,6 +28,7 @@ impl Outcome {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Accepted(_) => "accepted",
+            Self::Rejected(_) if self.is_accepted() => "accepted",
             Self::Rejected(_) => "rejected",
             Self::Unreachable(_) => "unreachable",
             Self::Timeout => "timeout",
@@ -77,6 +79,7 @@ pub struct Publisher {
     feedback: Feedback,
     clock: SharedClock,
     settings: SharedSettings,
+    metrics: Arc<Metrics>,
     permits: Arc<Semaphore>,
 }
 
@@ -87,9 +90,10 @@ impl Publisher {
         feedback: Feedback,
         clock: SharedClock,
         settings: SharedSettings,
+        metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(settings.get().publish_concurrency.max(1)));
-        Arc::new(Self { pool, store, feedback, clock, settings, permits })
+        Arc::new(Self { pool, store, feedback, clock, settings, metrics, permits })
     }
 
     pub fn prewarm(&self, relays: &[RelayUrl]) {
@@ -163,6 +167,7 @@ impl Publisher {
         let now = self.clock.now();
         let mut out = Vec::with_capacity(results.len());
         for (url, outcome, latency) in results {
+            self.metrics.relay_publish(&url, outcome.label());
             self.store
                 .record_delivery(&job.request_id, &url, attempt, outcome.label(), outcome.message(), Some(latency), now)
                 .await?;
@@ -172,8 +177,10 @@ impl Publisher {
     }
 
     async fn published(&self, job: &Job, accepted: usize, total: usize) -> anyhow::Result<bool> {
-        let changed = self.store.mark_published(&job.request_id, self.clock.now_ms()).await?;
+        let now_ms = self.clock.now_ms();
+        let changed = self.store.mark_published(&job.request_id, now_ms).await?;
         if changed {
+            self.metrics.publish_lateness(now_ms as i64 - job.schedule_at.as_secs() as i64 * 1000);
             tracing::info!("published {} ({accepted}/{total} relays)", job.summary());
             let text = published_message(accepted, total);
             self.feedback.send(Some(job.request_id), job.requester, &job.job_id, Status::Published, Some(text));

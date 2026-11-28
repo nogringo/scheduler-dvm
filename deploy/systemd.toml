@@ -1,0 +1,13 @@
+# Install as /etc/scheduler-dvm/config.toml, readable by everyone (it holds no secret).
+
+listen = "127.0.0.1:7777"
+public_url = "wss://dvm.example.com"
+data_dir = "/var/lib/scheduler-dvm"
+# systemd hands /etc/scheduler-dvm/secret.key to the service here (LoadCredential).
+secret_key_file = "/run/credentials/scheduler-dvm.service/secret.key"
+# Your npub, to sign in to /admin.
+admins = []
+trust_proxy_headers = true
+
+# Uncomment to serve /metrics to a Prometheus that sends this bearer token.
+# metrics_token = "at least 16 random characters"
