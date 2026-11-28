@@ -55,7 +55,7 @@ One process, one listening port, behind a TLS reverse proxy.
 A single axum server owns the port. It dispatches on the request:
 
 - `GET /` with `Upgrade: websocket`: axum does the handshake and hands the upgraded stream to `LocalRelay::take_connection`.
-- `GET /` with `Accept: application/nostr+json`: the NIP-11 document (name, description, DVM pubkey, supported NIPs, limits), with `Access-Control-Allow-Origin: *`.
+- `GET /` with `Accept: application/nostr+json`: the NIP-11 document, with the CORS headers NIP-11 requires (`OPTIONS /` answers preflights). `name`, `description` and `icon` come from the profile setting. `self` is the DVM's pubkey, `pubkey` the first configured admin (omitted when there is none). `limitation` gives the values the inbox relay enforces. There is no `software` field until the project has a homepage, since NIP-11 requires a URL there.
 - `POST /` with `Content-Type: application/nostr+json+rpc`: the NIP-86 relay management API, authorized with NIP-98.
 - `GET /`: a short landing page that says what the service is, its npub, and how to use it.
 - `/admin/*`: the embedded admin app (static files).
@@ -79,9 +79,14 @@ The DVM's own events (7000 feedback, kind 0, 10002, 31990) are inserted with `ad
 
 ### 4.3 Public relay intake
 
-A nostr-sdk client subscribes to the configured intake relays with `{"kinds":[5905,5],"#p":[<dvm>]}`. Each relay has a cursor stored in SQLite. On reconnect the subscription resumes with `since` = cursor minus a 10 minute margin. Relays that support NIP-77 are also reconciled with negentropy every 15 minutes, to catch events a websocket drop made us miss.
+One task per configured intake relay subscribes with `{"kinds":[5905,5],"#p":[<dvm>],"since":...}`. It is written by hand on tokio-tungstenite: the nostr-sdk client stores what it receives straight into its database, which would skip validation and lose the source relay.
 
-Received events go through the same validation as the write policy, then into the event store with `add_event`. The source relay is recorded with the job, so its feedback is published there too. An empty intake list disables this component.
+- **Cursor.** Each relay has a cursor in SQLite, set to the current time at the first EOSE and every minute while connected. A new session subscribes from the cursor minus `intake_margin_secs` (10 minutes), or from now minus that margin the first time.
+- **Negentropy (NIP-77).** Right after the first EOSE, then every `negentropy_interval_secs` (15 minutes), the task reconciles the last `intake_lookback_secs` (7 days) with the relay and fetches what the event store lacks. This catches what the live subscription cannot see, such as a request dated before its `since` or one missed during a websocket drop. Requests the DVM deleted (cancelled) or refused are not fetched again. A relay without NIP-77 answers `NEG-ERR` and only the subscription is used.
+- **NIP-42.** When a relay asks for authentication, the task answers with the DVM's key, then subscribes again.
+- **Reconnection.** Exponential backoff from 1 second to 1 minute.
+
+Received events go through the same validation as the write policy, then into the event store with `add_event`. The source relay is recorded with the job, so its feedback is published there too. An `error` for a request refused on an intake relay goes to that relay. The intake list is read at boot: changing it takes a restart until the admin (milestone 3) restarts the tasks. An empty list disables this component.
 
 ### 4.4 Job validation
 
@@ -199,9 +204,11 @@ Feedback is queued in memory, so a crash can lose the 7000 of the last state cha
 
 At boot, and whenever the operator changes them, the DVM publishes to its own relay and to the configured announcement relays:
 
-- kind 0: profile (name, about, picture);
-- kind 10002: its inbox relays, its own relay first, then the intake relays, marked `read`. Clients that follow the outbox model then send their 5905s to the right place;
-- kind 31990 (NIP-89): `d`, `k` = 5905, `t` = scheduler.
+- kind 0: profile (name, about, picture), with `"bot": true`;
+- kind 10002: its own relay first and unmarked (read and write: the DVM also publishes its 7000s there), then the intake relays marked `read`. Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place;
+- kind 31990 (NIP-89): `d` = `scheduler-dvm`, `k` = 5905, `t` = scheduler, and the profile as content.
+
+They are stored in the inbox relay and sent to the announcement relays at boot, then every `announce_interval_secs` (24 hours).
 
 ### 4.10 Admin
 
@@ -335,7 +342,7 @@ session_hours = 12
 Runtime settings live in SQLite and are edited from the admin:
 
 - limits;
-- intake relays and announcement relays (for example `wss://relay.primal.net` and `wss://relay.ditto.pub`);
+- intake relays and announcement relays (both default to `wss://relay.primal.net` and `wss://relay.ditto.pub`), the intake margin and lookback, the negentropy and announcement intervals;
 - retention and `max_lateness`;
 - the profile.
 
@@ -390,8 +397,8 @@ scheduler-dvm/
     publisher/       connection pool, delivery attempts, retries
     feedback.rs      7000 building and ordering
     net.rs           relay url parsing, private address checks
-    intake/          (milestone 2) public relay subscriptions, cursors, negentropy catch-up
-    announce/        (milestone 2) kinds 0, 10002, 31990
+    intake.rs        public relay subscriptions, cursors, negentropy catch-up, NIP-42
+    announce.rs      kinds 0, 10002, 31990
   tests/             integration tests (in process, and the real binary for restarts)
   admin/             (milestone 3) SvelteKit app, built into admin/build and embedded
   deploy/
@@ -426,7 +433,7 @@ In the spec, to propose upstream:
 ## 15. Milestones
 
 1. **Core** (done 2026-11-28): config, key, HTTP front and inbox relay (from the spike), validation, both stores, reconciliation, scheduler, publisher with retries, feedback. Integration, race and restart tests.
-2. **Reach**: announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
+2. **Reach** (done 2026-11-28): announcements (0, 10002, 31990), full NIP-11, public relay intake with cursors and negentropy.
 3. **Admin**: NIP-98 login, sessions, admin API, NIP-86, then the TypeScript app.
 4. **Hardening**: per-requester quotas, retention purge, metrics, Docker image, deploy examples.
 5. **Privacy upgrade**: the two `LocalRelay` changes in our fork, then author-only reads with NIP-42.

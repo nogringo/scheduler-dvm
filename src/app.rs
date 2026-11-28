@@ -8,14 +8,16 @@ use nostr_lmdb::NostrLmdb;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::announce::{self, Announcer};
 use crate::clock::SharedClock;
 use crate::config::Config;
 use crate::feedback::{self, Feedback, Status};
 use crate::http::{self, HttpState};
+use crate::intake::Intake;
 use crate::jobs;
 use crate::lifecycle::{self, CancelOrigin};
-use crate::publisher::{Publisher, published_message};
-use crate::relay::{self, NotifyingDb, SchedulerQueryPolicy, SchedulerWritePolicy};
+use crate::publisher::{Pool, Publisher, published_message};
+use crate::relay::{self, NotifyingDb, SchedulerQueryPolicy, SchedulerWritePolicy, Sources};
 use crate::scheduler::Scheduler;
 use crate::settings::SharedSettings;
 use crate::store::{InsertOutcome, JobState, Store};
@@ -56,13 +58,24 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     let settings = SharedSettings::new(store.settings().await?);
     let (feedback, feedback_rx) = Feedback::channel();
     let wake = Arc::new(Notify::new());
-    let publisher = Publisher::new(store.clone(), feedback.clone(), clock.clone(), settings.clone());
+    let pool = Arc::new(Pool::new(settings.clone()));
+    let publisher = Publisher::new(pool.clone(), store.clone(), feedback.clone(), clock.clone(), settings.clone());
+    let sources = Sources::default();
+    let public_url = RelayUrl::parse(&config.public_url)?;
 
     // Before anything can change the stores, so no request or cancellation slips past.
     reconcile(&events, &store, &keys, &feedback, &clock).await?;
     renotify(&store, &feedback).await?;
     resume_publications(&events, &store, &keys, &publisher, &clock).await?;
 
+    let policy = SchedulerWritePolicy {
+        keys: keys.clone(),
+        events: events.clone(),
+        store: store.clone(),
+        clock: clock.clone(),
+        settings: settings.clone(),
+        feedback: feedback.clone(),
+    };
     let relay = relay::build(
         NotifyingDb {
             inner: events.clone(),
@@ -71,15 +84,9 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
             feedback: feedback.clone(),
             clock: clock.clone(),
             wake: wake.clone(),
+            sources: sources.clone(),
         },
-        SchedulerWritePolicy {
-            keys: keys.clone(),
-            events: events.clone(),
-            store: store.clone(),
-            clock: clock.clone(),
-            settings: settings.clone(),
-            feedback: feedback.clone(),
-        },
+        policy.clone(),
         SchedulerQueryPolicy,
     );
 
@@ -88,6 +95,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         relay: relay.clone(),
         events: events.clone(),
         store: store.clone(),
+        pool: pool.clone(),
         keys: keys.clone(),
         clock: clock.clone(),
     };
@@ -106,12 +114,40 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         .run(),
     ));
 
+    for url in announce::parse_relays(&settings.get().intake_relays) {
+        let intake = Intake {
+            url,
+            keys: keys.clone(),
+            policy: policy.clone(),
+            relay: relay.clone(),
+            sources: sources.clone(),
+            events: events.clone(),
+            store: store.clone(),
+            clock: clock.clone(),
+            settings: settings.clone(),
+        };
+        tasks.push(tokio::spawn(intake.run()));
+    }
+    tasks.push(tokio::spawn(
+        Announcer {
+            keys: keys.clone(),
+            public_url: public_url.clone(),
+            relay: relay.clone(),
+            pool: pool.clone(),
+            clock: clock.clone(),
+            settings: settings.clone(),
+        }
+        .run(),
+    ));
+
     let npub = keys.public_key().to_bech32()?;
+    let profile = settings.get().profile;
+    let admin = config.admin_keys()?.into_iter().next();
     let state = HttpState {
         relay,
         store: store.clone(),
-        nip11: Arc::new(http::nip11(&keys.public_key().to_hex(), relay::MAX_EVENT_SIZE, relay::MAX_MESSAGE_SIZE)),
-        landing: Arc::new(http::landing(&npub, &config.public_url)),
+        nip11: Arc::new(http::nip11(&keys.public_key(), admin.as_ref(), &profile)),
+        landing: Arc::new(http::landing(&npub, &config.public_url, &profile)),
         trust_proxy_headers: config.trust_proxy_headers,
     };
     let listener = tokio::net::TcpListener::bind(config.listen)

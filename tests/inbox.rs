@@ -21,7 +21,7 @@ async fn serves_nip11_landing_page_and_health() {
     assert_eq!(nip11.headers()["content-type"], "application/nostr+json");
     assert_eq!(nip11.headers()["access-control-allow-origin"], "*");
     let doc: serde_json::Value = nip11.json().await.unwrap();
-    assert_eq!(doc["pubkey"], t.pubkey().to_hex());
+    assert_eq!(doc["self"], t.pubkey().to_hex());
     assert_eq!(doc["limitation"]["restricted_writes"], true);
 
     let landing = http.get(&t.http).send().await.unwrap().text().await.unwrap();

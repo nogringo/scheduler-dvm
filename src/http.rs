@@ -7,11 +7,14 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use nostr::prelude::PublicKey;
 use hyper_util::rt::TokioIo;
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use crate::relay::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE};
+use crate::settings::Profile;
 use crate::store::Store;
 
 #[derive(Clone)]
@@ -25,35 +28,65 @@ pub struct HttpState {
 
 pub fn router(state: HttpState) -> Router {
     Router::new()
-        .route("/", get(root))
+        .route("/", get(root).options(preflight))
         .route("/healthz", get(healthz))
         .with_state(state)
 }
 
-pub fn nip11(npub_hex: &str, settings_max_event: usize, max_message: usize) -> Value {
-    json!({
-        "name": "Scheduler DVM",
-        "description": "Publishes signed Nostr events at a scheduled time (kind 5905). This relay only accepts job requests and their cancellations.",
-        "pubkey": npub_hex,
-        "supported_nips": [1, 9, 11, 44, 89, 90],
-        "software": "scheduler-dvm",
+/// `self` is the DVM; `pubkey` is the operator to contact, when one is configured.
+pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile) -> Value {
+    let mut doc = json!({
+        "name": profile.name,
+        "description": format!("{} This relay only accepts kind 5905 job requests and their kind 5 cancellations.", profile.about),
+        "self": dvm.to_hex(),
+        "supported_nips": [1, 9, 11, 77, 90],
         "version": env!("CARGO_PKG_VERSION"),
+        // Values the inbox relay enforces (nostr-sdk LocalRelay defaults and our overrides).
         "limitation": {
-            "max_message_length": max_message,
-            "max_content_length": settings_max_event,
+            "max_message_length": MAX_MESSAGE_SIZE,
+            "max_subscriptions": 500,
+            "max_subid_length": 250,
+            "max_limit": 500,
+            "default_limit": 500,
+            "max_content_length": MAX_EVENT_SIZE,
+            "min_pow_difficulty": 0,
             "auth_required": false,
+            "payment_required": false,
             "restricted_writes": true,
         },
-    })
+    });
+    if let Some(admin) = admin {
+        doc["pubkey"] = json!(admin.to_hex());
+    }
+    if let Some(picture) = &profile.picture {
+        doc["icon"] = json!(picture);
+    }
+    doc
 }
 
-pub fn landing(npub: &str, public_url: &str) -> String {
+pub fn landing(npub: &str, public_url: &str, profile: &Profile) -> String {
+    let name = escape(&profile.name);
+    let about = escape(&profile.about);
     format!(
-        "<!doctype html><meta charset=utf-8><title>Scheduler DVM</title>\
-         <h1>Scheduler DVM</h1>\
-         <p>Send kind 5905 job requests to <code>{public_url}</code> to publish signed Nostr events later.</p>\
+        "<!doctype html><meta charset=utf-8><title>{name}</title>\
+         <h1>{name}</h1><p>{about}</p>\
+         <p>Send kind 5905 job requests to <code>{public_url}</code>.</p>\
          <p>DVM: <code>{npub}</code></p>"
     )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+const CORS: [(header::HeaderName, &str); 3] = [
+    (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+    (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+];
+
+async fn preflight() -> Response {
+    (StatusCode::NO_CONTENT, CORS).into_response()
 }
 
 async fn root(
@@ -95,14 +128,7 @@ async fn root(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("application/nostr+json"));
     if wants_nip11 {
-        return (
-            [
-                (header::CONTENT_TYPE, "application/nostr+json"),
-                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            ],
-            state.nip11.to_string(),
-        )
-            .into_response();
+        return (CORS, [(header::CONTENT_TYPE, "application/nostr+json")], state.nip11.to_string()).into_response();
     }
 
     Html(state.landing.as_str().to_owned()).into_response()

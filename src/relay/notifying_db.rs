@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nostr::prelude::*;
 use nostr_database::error::Error as DatabaseError;
@@ -14,6 +14,9 @@ use crate::jobs;
 use crate::lifecycle::{self, CancelOrigin};
 use crate::store::{InsertOutcome, Store};
 
+/// The intake relay each request in flight came from. Requests absent from it came to the inbox.
+pub type Sources = Arc<Mutex<HashMap<EventId, RelayUrl>>>;
+
 /// Wraps the event store so job state follows each successful save, before the relay
 /// answers `OK`. If the process dies in between, boot reconciliation catches up.
 pub struct NotifyingDb {
@@ -23,6 +26,7 @@ pub struct NotifyingDb {
     pub feedback: Feedback,
     pub clock: SharedClock,
     pub wake: Arc<Notify>,
+    pub sources: Sources,
 }
 
 impl std::fmt::Debug for NotifyingDb {
@@ -41,7 +45,9 @@ impl NotifyingDb {
                     return Ok(());
                 }
             };
-            match self.store.insert_job(&job, "inbox", self.clock.now()).await? {
+            let source = self.sources.lock().unwrap().remove(&event.id);
+            let source = source.as_ref().map_or("inbox", RelayUrl::as_str);
+            match self.store.insert_job(&job, source, self.clock.now()).await? {
                 InsertOutcome::Inserted => {
                     tracing::info!("scheduled {}", job.summary());
                     self.feedback.send(Some(job.request_id), job.requester, &job.job_id, Status::Scheduled, None);

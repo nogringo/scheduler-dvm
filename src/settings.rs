@@ -19,6 +19,35 @@ pub struct Settings {
     pub attempt_timeout_ms: u64,
     pub retry_delays_ms: Vec<u64>,
     pub idle_connection_secs: u64,
+    /// Public relays listened to as a fallback inbox.
+    pub intake_relays: Vec<String>,
+    /// Where the kinds 0, 10002 and 31990 are published.
+    pub announce_relays: Vec<String>,
+    /// Overlap when resuming an intake subscription, against clock skew and slow propagation.
+    pub intake_margin_secs: u64,
+    /// How far back negentropy reconciles with each intake relay.
+    pub intake_lookback_secs: u64,
+    pub negentropy_interval_secs: u64,
+    pub announce_interval_secs: u64,
+    pub profile: Profile,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub about: String,
+    pub picture: Option<String>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: "Scheduler DVM".into(),
+            about: "Publishes signed Nostr events at a scheduled time (kind 5905).".into(),
+            picture: None,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -35,8 +64,19 @@ impl Default for Settings {
             attempt_timeout_ms: 10_000,
             retry_delays_ms: vec![10_000, 60_000, 300_000, 1_800_000, 7_200_000],
             idle_connection_secs: 300,
+            intake_relays: default_relays(),
+            announce_relays: default_relays(),
+            intake_margin_secs: 600,
+            intake_lookback_secs: 7 * 24 * 3600,
+            negentropy_interval_secs: 900,
+            announce_interval_secs: 24 * 3600,
+            profile: Profile::default(),
         }
     }
+}
+
+fn default_relays() -> Vec<String> {
+    vec!["wss://relay.primal.net".into(), "wss://relay.ditto.pub".into()]
 }
 
 #[derive(Clone, Default)]

@@ -29,7 +29,7 @@ pub fn now() -> u64 {
     now_ms() / 1000
 }
 
-/// Fast retries, short timeouts, and target relays on 127.0.0.1.
+/// Fast retries, short timeouts, relays on 127.0.0.1, and never a public relay.
 pub fn test_settings() -> Settings {
     Settings {
         allow_private_relays: true,
@@ -37,6 +37,10 @@ pub fn test_settings() -> Settings {
         connect_timeout_ms: 500,
         attempt_timeout_ms: 1_000,
         retry_delays_ms: vec![200, 400],
+        intake_relays: vec![],
+        announce_relays: vec![],
+        intake_margin_secs: 60,
+        negentropy_interval_secs: 1,
         ..Settings::default()
     }
 }
@@ -78,7 +82,7 @@ pub enum Reply {
 #[derive(Clone)]
 pub struct TargetRelay {
     pub url: String,
-    received: Arc<Mutex<Vec<(EventId, u64)>>>,
+    received: Arc<Mutex<Vec<(Event, u64)>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
     fallback: Reply,
 }
@@ -117,7 +121,7 @@ impl TargetRelay {
                 continue;
             }
             let Ok(event) = serde_json::from_value::<Event>(value[1].clone()) else { continue };
-            self.received.lock().unwrap().push((event.id, now_ms()));
+            self.received.lock().unwrap().push((event.clone(), now_ms()));
             let reply = self.script.lock().unwrap().pop_front().unwrap_or_else(|| self.fallback.clone());
             let ok = match reply {
                 Reply::Accept => json!(["OK", event.id, true, ""]),
@@ -132,7 +136,11 @@ impl TargetRelay {
 
     /// When each copy of the event arrived, in ms.
     pub fn received(&self, id: &EventId) -> Vec<u64> {
-        self.received.lock().unwrap().iter().filter(|(e, _)| e == id).map(|(_, at)| *at).collect()
+        self.received.lock().unwrap().iter().filter(|(e, _)| &e.id == id).map(|(_, at)| *at).collect()
+    }
+
+    pub fn events(&self) -> Vec<Event> {
+        self.received.lock().unwrap().iter().map(|(e, _)| e.clone()).collect()
     }
 
     pub async fn wait_for(&self, id: &EventId, timeout: Duration) -> Option<u64> {
@@ -181,11 +189,19 @@ impl TestDvm {
         Self::start_with_clock(settings, Arc::new(SystemClock)).await
     }
 
+    pub async fn start_with_keys(settings: Settings, keys: Keys) -> Self {
+        Self::launch(settings, Arc::new(SystemClock), keys).await
+    }
+
     pub async fn start_with_clock(settings: Settings, clock: SharedClock) -> Self {
+        Self::launch(settings, clock, Keys::generate()).await
+    }
+
+    async fn launch(settings: Settings, clock: SharedClock, keys: Keys) -> Self {
         let dir = tempfile::tempdir().unwrap();
         seed_settings(dir.path(), &settings).await;
         let config = test_config(dir.path(), "127.0.0.1:0".parse().unwrap());
-        let dvm = scheduler_dvm::start(&config, Keys::generate(), clock).await.unwrap();
+        let dvm = scheduler_dvm::start(&config, keys, clock).await.unwrap();
         let url = format!("ws://{}", dvm.addr);
         let http = format!("http://{}", dvm.addr);
         Self { dvm, dir, url, http }
@@ -321,9 +337,14 @@ pub fn payload(job_id: &str, at: u64, event: &Event, relays: &[&str]) -> Value {
 }
 
 pub fn job_request(client: &Keys, dvm: &PublicKey, payload: &Value) -> Event {
+    job_request_at(client, dvm, payload, Timestamp::now())
+}
+
+pub fn job_request_at(client: &Keys, dvm: &PublicKey, payload: &Value, created_at: Timestamp) -> Event {
     let content = nip44::encrypt(client.secret_key(), dvm, payload.to_string(), nip44::Version::V2).unwrap();
     EventBuilder::new(job_request_kind(), content)
         .tags([Tag::public_key(*dvm), Tag::parse(["encrypted"]).unwrap()])
+        .custom_created_at(created_at)
         .finalize(client)
         .unwrap()
 }

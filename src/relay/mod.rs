@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nostr_sdk::local_relay::LocalRelay;
 
-pub use self::notifying_db::NotifyingDb;
+pub use self::notifying_db::{NotifyingDb, Sources};
 pub use self::query_policy::SchedulerQueryPolicy;
 pub use self::write_policy::SchedulerWritePolicy;
 

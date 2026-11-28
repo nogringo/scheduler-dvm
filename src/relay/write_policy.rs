@@ -32,9 +32,10 @@ impl std::fmt::Debug for SchedulerWritePolicy {
 }
 
 impl SchedulerWritePolicy {
-    async fn check(&self, event: &Event) -> Result<(), Rejection> {
+    /// `source` is the intake relay the event came from, where an `error` 7000 must go too.
+    pub async fn check(&self, event: &Event, source: Option<&RelayUrl>) -> Result<(), Rejection> {
         if jobs::is_job_request(event) {
-            self.check_job(event).await
+            self.check_job(event, source).await
         } else if event.kind == Kind::EventDeletion {
             self.check_deletion(event).await
         } else {
@@ -42,7 +43,7 @@ impl SchedulerWritePolicy {
         }
     }
 
-    async fn check_job(&self, event: &Event) -> Result<(), Rejection> {
+    async fn check_job(&self, event: &Event, source: Option<&RelayUrl>) -> Result<(), Rejection> {
         if !jobs::addressed_to(event, &self.keys.public_key()) {
             return Err(Rejection::blocked("job is not addressed to this DVM"));
         }
@@ -52,8 +53,9 @@ impl SchedulerWritePolicy {
             Ok(DatabaseEventStatus::Deleted) => return Err(Rejection::blocked("this job was cancelled")),
             _ => {}
         }
-        let job = jobs::parse(&self.keys, event).map_err(|r| self.with_feedback(event, r))?;
-        jobs::check_limits(&job, self.clock.now(), &self.settings.get()).map_err(|r| self.with_feedback(event, r))?;
+        let job = jobs::parse(&self.keys, event).map_err(|r| self.with_feedback(event, r, source))?;
+        jobs::check_limits(&job, self.clock.now(), &self.settings.get())
+            .map_err(|r| self.with_feedback(event, r, source))?;
         match self.store.job_id_taken(&job.requester, &job.job_id).await {
             // No feedback: it would land on the existing job's status.
             Ok(true) => Err(Rejection::invalid("job_id already used")),
@@ -85,10 +87,10 @@ impl SchedulerWritePolicy {
     }
 
     /// Clients that only watch 7000 events learn about the rejection too.
-    fn with_feedback(&self, event: &Event, rejection: Rejection) -> Rejection {
+    fn with_feedback(&self, event: &Event, rejection: Rejection, source: Option<&RelayUrl>) -> Rejection {
         if let Some(job_id) = &rejection.job_id {
             let text = format!("{}: {}", rejection.prefix, rejection.message);
-            self.feedback.send(None, event.pubkey, job_id, Status::Error, Some(text));
+            self.feedback.send_via(source.cloned(), event.pubkey, job_id, Status::Error, Some(text));
         }
         rejection
     }
@@ -101,7 +103,7 @@ impl WritePolicy for SchedulerWritePolicy {
         _addr: &'a SocketAddr,
     ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
-            match self.check(event).await {
+            match self.check(event, None).await {
                 Ok(()) => WritePolicyResult::Accept,
                 Err(rejection) => WritePolicyResult::reject(rejection.prefix, rejection.message),
             }

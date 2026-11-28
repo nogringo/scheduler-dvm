@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::clock::SharedClock;
+use crate::publisher::Pool;
 use crate::store::{JobState, Store};
 
 pub const KIND_FEEDBACK: u16 = 7000;
@@ -48,6 +49,8 @@ impl Status {
 #[derive(Debug)]
 pub struct Message {
     request_id: Option<EventId>,
+    /// Intake relay to answer on when there is no job row to read it from.
+    source: Option<RelayUrl>,
     requester: PublicKey,
     job_id: String,
     status: Status,
@@ -75,7 +78,24 @@ impl Feedback {
         status: Status,
         text: Option<String>,
     ) {
-        let message = Message { request_id, requester, job_id: job_id.to_owned(), status, text };
+        self.queue(Message { request_id, source: None, requester, job_id: job_id.to_owned(), status, text });
+    }
+
+    /// For feedback with no job row behind it, such as an `error` on a request seen on an intake relay.
+    pub fn send_via(
+        &self,
+        source: Option<RelayUrl>,
+        requester: PublicKey,
+        job_id: &str,
+        status: Status,
+        text: Option<String>,
+    ) {
+        self.queue(Message { request_id: None, source, requester, job_id: job_id.to_owned(), status, text });
+    }
+
+    fn queue(&self, message: Message) {
+        let status = message.status;
+        let job_id = message.job_id.clone();
         if self.tx.send(message).is_err() {
             tracing::warn!("feedback queue closed, dropped a {} for job {job_id}", status.as_str());
         }
@@ -105,12 +125,13 @@ pub struct Sink {
     pub relay: LocalRelay,
     pub events: Arc<dyn NostrDatabase>,
     pub store: Store,
+    pub pool: Arc<Pool>,
     pub keys: Keys,
     pub clock: SharedClock,
 }
 
 pub async fn run(sink: Sink, mut rx: mpsc::UnboundedReceiver<Message>) {
-    let Sink { relay, events, store, keys, clock } = sink;
+    let Sink { relay, events, store, pool, keys, clock } = sink;
     // Clients keep the newest 7000 per job, so each one gets a strictly later created_at,
     // also across restarts.
     let mut last: HashMap<String, Timestamp> = HashMap::new();
@@ -136,9 +157,23 @@ pub async fn run(sink: Sink, mut rx: mpsc::UnboundedReceiver<Message>) {
                 continue;
             }
         };
-        if let Err(e) = relay.add_event(event).await {
+        if let Err(e) = relay.add_event(event.clone()).await {
             tracing::error!("cannot store feedback for job {}: {e}", msg.job_id);
             continue;
+        }
+        let route = match msg.request_id {
+            Some(id) => store.job(&id).await.ok().flatten().and_then(|row| RelayUrl::parse(&row.source).ok()),
+            None => msg.source.clone(),
+        };
+        if let Some(url) = route {
+            // Spawned: a slow intake relay must not hold up the queue. created_at keeps the order.
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let outcome = pool.publish(&url, &event).await;
+                if !outcome.is_accepted() {
+                    tracing::warn!("feedback {} not accepted by {url}: {outcome:?}", event.id);
+                }
+            });
         }
         if let (Some(request_id), Some(state)) = (msg.request_id, msg.status.state())
             && let Err(e) = store.mark_notified(&request_id, state).await {

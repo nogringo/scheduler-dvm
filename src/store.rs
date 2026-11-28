@@ -365,6 +365,29 @@ impl Store {
             .collect()
     }
 
+    pub async fn cursor(&self, relay: &RelayUrl) -> anyhow::Result<Option<Timestamp>> {
+        let row = sqlx::query("SELECT last_seen FROM intake_cursors WHERE relay = ?")
+            .bind(relay.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(Timestamp::from_secs(row.try_get::<i64, _>(0)? as u64)),
+            None => None,
+        })
+    }
+
+    pub async fn save_cursor(&self, relay: &RelayUrl, at: Timestamp) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO intake_cursors (relay, last_seen) VALUES (?, ?) \
+             ON CONFLICT (relay) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)",
+        )
+        .bind(relay.as_str())
+        .bind(at.as_secs() as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Stored values override the defaults, field by field.
     pub async fn settings(&self) -> anyhow::Result<Settings> {
         let rows = sqlx::query("SELECT key, value FROM settings").fetch_all(&self.pool).await?;

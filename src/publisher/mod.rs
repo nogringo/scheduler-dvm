@@ -8,7 +8,7 @@ use futures_util::future::join_all;
 use nostr::prelude::*;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use self::pool::Pool;
+pub use self::pool::Pool;
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
 use crate::jobs::Job;
@@ -72,7 +72,7 @@ impl Outcome {
 }
 
 pub struct Publisher {
-    pool: Pool,
+    pool: Arc<Pool>,
     store: Store,
     feedback: Feedback,
     clock: SharedClock,
@@ -81,9 +81,15 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn new(store: Store, feedback: Feedback, clock: SharedClock, settings: SharedSettings) -> Arc<Self> {
+    pub fn new(
+        pool: Arc<Pool>,
+        store: Store,
+        feedback: Feedback,
+        clock: SharedClock,
+        settings: SharedSettings,
+    ) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(settings.get().publish_concurrency.max(1)));
-        Arc::new(Self { pool: Pool::new(settings.clone()), store, feedback, clock, settings, permits })
+        Arc::new(Self { pool, store, feedback, clock, settings, permits })
     }
 
     pub fn prewarm(&self, relays: &[RelayUrl]) {
