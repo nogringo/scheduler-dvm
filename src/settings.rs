@@ -46,6 +46,13 @@ pub struct Profile {
     pub picture: Option<String>,
 }
 
+impl Profile {
+    /// The configured picture, else the one the DVM serves itself.
+    pub fn picture_url(&self, http_base: &str) -> String {
+        self.picture.clone().unwrap_or_else(|| format!("{http_base}{}", crate::http::PICTURE_PATH))
+    }
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Self {

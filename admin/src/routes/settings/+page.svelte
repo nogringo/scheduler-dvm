@@ -147,7 +147,7 @@
 				<p class="muted">Shown to clients in the DVM's kind 0, its NIP-89 handler and its NIP-11 document.</p>
 				<label>Name <input bind:value={name} maxlength="100" required /></label>
 				<label>Description <textarea bind:value={about} rows="3" maxlength="2000"></textarea></label>
-				<label>Picture <span class="hint">https url, optional</span><input bind:value={picture} type="url" placeholder="https://" /></label>
+				<label>Picture <span class="hint">https url, empty for the built-in one</span><input bind:value={picture} type="url" placeholder="https://" /></label>
 			</fieldset>
 
 			<fieldset>

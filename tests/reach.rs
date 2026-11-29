@@ -77,6 +77,10 @@ async fn announces_its_profile_relays_and_handler() {
     let profile: Value = serde_json::from_str(&find(0).content).unwrap();
     assert_eq!(profile["name"], "Scheduler DVM");
     assert_eq!(profile["bot"], true);
+    assert_eq!(profile["picture"], "https://dvm.example.com/picture.png");
+    let picture = reqwest::get(format!("{}/picture.png", t.http)).await.unwrap();
+    assert_eq!(picture.headers()["content-type"], "image/png");
+    assert!(picture.bytes().await.unwrap().starts_with(b"\x89PNG"));
 
     let relays = tag(find(10002), "r");
     assert_eq!(relays.len(), 2);

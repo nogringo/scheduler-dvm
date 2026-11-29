@@ -20,6 +20,9 @@ use crate::health::{SCHEDULER_STALL, SKEW_WARNING_SECS};
 use crate::relay::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE};
 use crate::settings::Profile;
 
+pub const PICTURE_PATH: &str = "/picture.png";
+const PICTURE: &[u8] = include_bytes!("../assets/picture.png");
+
 #[derive(Clone)]
 pub struct AppState {
     pub relay: LocalRelay,
@@ -31,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(root).post(rpc).options(preflight))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route(PICTURE_PATH, get(picture))
         .nest("/api/admin", admin::router())
         .route("/admin", get(admin::admin_index))
         .route("/admin/", get(admin::admin_index))
@@ -39,10 +43,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// `self` is the DVM; `pubkey` is the operator to contact, when one is configured.
-pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile) -> Value {
+pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile, http_base: &str) -> Value {
     let mut doc = json!({
         "name": profile.name,
         "description": format!("{} This relay only accepts kind 5905 job requests and their kind 5 cancellations.", profile.about),
+        "icon": profile.picture_url(http_base),
         "self": dvm.to_hex(),
         "supported_nips": [1, 9, 11, 42, 77, 90],
         "version": env!("CARGO_PKG_VERSION"),
@@ -63,17 +68,16 @@ pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile) -> V
     if let Some(admin) = admin {
         doc["pubkey"] = json!(admin.to_hex());
     }
-    if let Some(picture) = &profile.picture {
-        doc["icon"] = json!(picture);
-    }
     doc
 }
 
-pub fn landing(npub: &str, public_url: &str, profile: &Profile) -> String {
+pub fn landing(npub: &str, public_url: &str, http_base: &str, profile: &Profile) -> String {
     let name = escape(&profile.name);
     let about = escape(&profile.about);
+    let picture = escape(&profile.picture_url(http_base));
     format!(
-        "<!doctype html><meta charset=utf-8><title>{name}</title>\
+        "<!doctype html><meta charset=utf-8><title>{name}</title><link rel=icon href=\"{picture}\">\
+         <img src=\"{picture}\" alt=\"\" width=96 height=96>\
          <h1>{name}</h1><p>{about}</p>\
          <p>Send kind 5905 job requests to <code>{public_url}</code>.</p>\
          <p>DVM: <code>{npub}</code></p>"
@@ -138,12 +142,21 @@ async fn root(
         .is_some_and(|v| v.contains("application/nostr+json"));
     let profile = ctx.settings.get().profile;
     if wants_nip11 {
-        let doc = nip11(&ctx.keys.public_key(), ctx.admins.first(), &profile);
+        let doc = nip11(&ctx.keys.public_key(), ctx.admins.first(), &profile, &ctx.http_base);
         return (CORS, [(header::CONTENT_TYPE, "application/nostr+json")], doc.to_string()).into_response();
     }
 
     let npub = ctx.keys.public_key().to_bech32().unwrap_or_default();
-    Html(landing(&npub, ctx.public_url.as_str(), &profile)).into_response()
+    Html(landing(&npub, ctx.public_url.as_str(), &ctx.http_base, &profile)).into_response()
+}
+
+async fn picture() -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "image/png"),
+        (header::CACHE_CONTROL, "public, max-age=86400"),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    ];
+    (headers, PICTURE).into_response()
 }
 
 /// NIP-86 lives on the relay's own url.

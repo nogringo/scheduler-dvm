@@ -61,6 +61,7 @@ A single axum server owns the port. It dispatches on the request:
 - `/admin/*`: the embedded admin app (static files).
 - `/api/admin/*`: the admin API (see 4.10).
 - `/healthz` and `/metrics` (section 10).
+- `/picture.png`: the default profile picture, embedded in the binary (source in `assets/picture.svg`).
 
 The client address passed to the relay comes from `X-Forwarded-For` only when `trust_proxy_headers` is set.
 
@@ -218,7 +219,7 @@ Feedback is queued in memory, so a crash can lose the 7000 of the last state cha
 
 At boot, and whenever the operator changes them, the DVM publishes to its own relay and to the configured announcement relays:
 
-- kind 0: profile (name, about, picture), with `"bot": true`;
+- kind 0: profile (name, about, picture), with `"bot": true`. Without a configured picture, it points to the DVM's own `/picture.png`, which NIP-11 `icon` and the landing page use too;
 - kind 10002: its own relay first and unmarked (read and write: the DVM also publishes its 7000s there), then the intake relays marked `read`. Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place;
 - kind 31990 (NIP-89): `d` = `scheduler-dvm`, `k` = 5905, `t` = scheduler, and the profile as content.
 

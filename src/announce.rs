@@ -95,16 +95,13 @@ pub fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
         .collect()
 }
 
-fn metadata(profile: &Profile) -> Value {
-    let mut content = json!({ "name": profile.name, "about": profile.about, "bot": true });
-    if let Some(picture) = &profile.picture {
-        content["picture"] = json!(picture);
-    }
-    content
+fn metadata(profile: &Profile, http_base: &str) -> Value {
+    json!({ "name": profile.name, "about": profile.about, "picture": profile.picture_url(http_base), "bot": true })
 }
 
 pub fn build(keys: &Keys, public_url: &RelayUrl, settings: &Settings, now: Timestamp) -> anyhow::Result<Vec<Event>> {
-    let content = metadata(&settings.profile).to_string();
+    let http_base = crate::context::http_base(public_url.as_str())?;
+    let content = metadata(&settings.profile, &http_base).to_string();
     let profile = EventBuilder::new(Kind::Metadata, content.clone()).custom_created_at(now).finalize(keys)?;
 
     // The DVM's own relay first and unmarked (read and write), then the intake relays it reads.

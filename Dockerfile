@@ -12,6 +12,7 @@ FROM rust:1.98-alpine AS build
 RUN apk add --no-cache build-base
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY assets assets
 COPY forks forks
 COPY migrations migrations
 COPY src src

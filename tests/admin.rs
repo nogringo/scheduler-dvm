@@ -188,7 +188,9 @@ async fn settings_apply_without_a_restart() {
     profile["name"] = json!("Night Shift");
     let (status, body) = api.put("/api/admin/settings", json!({ "profile": profile })).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(api.nip11().await["name"], "Night Shift");
+    let nip11 = api.nip11().await;
+    assert_eq!(nip11["name"], "Night Shift");
+    assert_eq!(nip11["icon"], "https://dvm.example.com/picture.png");
     let renamed = eventually(WAIT, || async {
         let mut c = t.client(&Keys::generate()).await;
         let profiles = c.query(json!({ "kinds": [0], "authors": [t.pubkey()] })).await.unwrap();
