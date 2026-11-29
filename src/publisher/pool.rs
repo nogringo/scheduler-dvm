@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::Outcome;
+use super::{Outcome, Proxy};
 use crate::net;
 use crate::settings::SharedSettings;
 
@@ -29,11 +29,12 @@ enum Command {
 pub struct Pool {
     actors: Mutex<HashMap<RelayUrl, mpsc::Sender<Command>>>,
     settings: SharedSettings,
+    proxy: Option<Proxy>,
 }
 
 impl Pool {
-    pub fn new(settings: SharedSettings) -> Self {
-        Self { actors: Mutex::new(HashMap::new()), settings }
+    pub fn new(settings: SharedSettings, proxy: Option<Proxy>) -> Self {
+        Self { actors: Mutex::new(HashMap::new()), settings, proxy }
     }
 
     fn actor(&self, url: &RelayUrl) -> mpsc::Sender<Command> {
@@ -42,7 +43,7 @@ impl Pool {
             return tx.clone();
         }
         let (tx, rx) = mpsc::channel(256);
-        tokio::spawn(run_actor(url.clone(), rx, self.settings.clone()));
+        tokio::spawn(run_actor(url.clone(), rx, self.settings.clone(), self.proxy.clone()));
         actors.insert(url.clone(), tx.clone());
         tx
     }
@@ -70,7 +71,7 @@ impl Pool {
     }
 }
 
-async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: SharedSettings) {
+async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: SharedSettings, proxy: Option<Proxy>) {
     let mut conn: Option<Connection> = None;
     let mut last_used = Instant::now();
 
@@ -82,7 +83,7 @@ async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: Sha
                 Ok(Some(command)) => command,
                 _ => return close(rx),
             };
-            let connection = match connect(&url, &settings).await {
+            let connection = match connect(&url, &settings, proxy.as_ref()).await {
                 Ok(ws) => conn.insert(Connection::new(ws)),
                 Err(error) => {
                     // Everyone queued behind this attempt gets the same answer instead of reconnecting in turn.
@@ -317,7 +318,7 @@ fn close(mut rx: mpsc::Receiver<Command>) {
     }
 }
 
-async fn connect(url: &RelayUrl, settings: &SharedSettings) -> Result<Ws, String> {
+async fn connect(url: &RelayUrl, settings: &SharedSettings, proxy: Option<&Proxy>) -> Result<Ws, String> {
     let settings = settings.get();
     let limit = Duration::from_millis(settings.connect_timeout_ms);
     let target = net::target(url.as_str()).ok_or("unsupported relay url")?;
@@ -327,27 +328,38 @@ async fn connect(url: &RelayUrl, settings: &SharedSettings) -> Result<Ws, String
         .map_err(|_| "dns timeout".to_string())?
         .map_err(|e| format!("dns error: {e}"))?
         .collect();
-    let allowed: Vec<SocketAddr> = addrs
+    let mut allowed: Vec<SocketAddr> = addrs
         .into_iter()
         .filter(|a| settings.allow_private_relays || net::is_public(a.ip()))
         .collect();
     if allowed.is_empty() {
         return Err("no public address for this relay".into());
     }
+    if proxy.is_some() {
+        // Tor exits reach IPv4 more reliably than IPv6.
+        allowed.sort_by_key(SocketAddr::is_ipv6);
+    }
 
     // Connect to the address we checked, so DNS rebinding cannot swap it afterwards.
     let mut last_error = String::from("connection failed");
     for addr in allowed {
-        match timeout(limit, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
+        let stream = match proxy {
+            Some(proxy) => proxy.connect(addr, limit).await,
+            None => match timeout(limit, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(e)) => Err(format!("connection failed: {e}")),
+                Err(_) => Err("connection timeout".into()),
+            },
+        };
+        match stream {
+            Ok(stream) => {
                 return match timeout(limit, tokio_tungstenite::client_async_tls(url.as_str(), stream)).await {
                     Ok(Ok((ws, _))) => Ok(ws),
                     Ok(Err(e)) => Err(format!("websocket handshake failed: {e}")),
                     Err(_) => Err("websocket handshake timeout".into()),
                 };
             }
-            Ok(Err(e)) => last_error = format!("connection failed: {e}"),
-            Err(_) => last_error = "connection timeout".into(),
+            Err(error) => last_error = error,
         }
     }
     Err(last_error)
@@ -363,7 +375,17 @@ mod tests {
     async fn connects_to_a_public_relay_over_tls() {
         let settings = SharedSettings::new(Settings::default());
         let url = RelayUrl::parse("wss://relay.primal.net").unwrap();
-        let mut ws = connect(&url, &settings).await.expect("tls handshake");
+        let mut ws = connect(&url, &settings, None).await.expect("tls handshake");
+        ws.close(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Tor listening on 127.0.0.1:9050"]
+    async fn connects_to_a_public_relay_through_tor() {
+        let settings = SharedSettings::new(Settings { connect_timeout_ms: 30_000, ..Settings::default() });
+        let proxy = Proxy::parse("socks5://127.0.0.1:9050").unwrap();
+        let url = RelayUrl::parse("wss://relay.primal.net").unwrap();
+        let mut ws = connect(&url, &settings, Some(&proxy)).await.expect("handshake through tor");
         ws.close(None).await.unwrap();
     }
 
@@ -371,6 +393,6 @@ mod tests {
     async fn refuses_hosts_resolving_to_private_addresses() {
         let settings = SharedSettings::new(Settings::default());
         let url = RelayUrl::parse("ws://localhost:7777").unwrap();
-        assert_eq!(connect(&url, &settings).await.unwrap_err(), "no public address for this relay");
+        assert_eq!(connect(&url, &settings, None).await.unwrap_err(), "no public address for this relay");
     }
 }

@@ -1,4 +1,5 @@
 mod pool;
+mod proxy;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use nostr::prelude::*;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use self::pool::Pool;
+pub use self::proxy::Proxy;
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
 use crate::jobs::Job;

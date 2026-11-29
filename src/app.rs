@@ -78,9 +78,11 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     let wake = Arc::new(Notify::new());
     let metrics = Arc::new(Metrics::default());
     let health = Arc::new(Health::default());
-    let pool = Arc::new(Pool::new(settings.clone()));
+    let pool = Arc::new(Pool::new(settings.clone(), None));
+    // Apart from the DVM's own events, so a relay never sees both on one connection.
+    let publish_pool = Arc::new(Pool::new(settings.clone(), config.publish_proxy()?));
     let publisher =
-        Publisher::new(pool.clone(), store.clone(), feedback.clone(), clock.clone(), settings.clone(), metrics.clone());
+        Publisher::new(publish_pool, store.clone(), feedback.clone(), clock.clone(), settings.clone(), metrics.clone());
     let sources = Sources::default();
     let public_url = RelayUrl::parse(&config.public_url)?;
 

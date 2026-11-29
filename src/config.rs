@@ -5,6 +5,8 @@ use anyhow::{Context, bail};
 use nostr::prelude::{Keys, PublicKey, RelayUrl};
 use serde::Deserialize;
 
+use crate::publisher::Proxy;
+
 pub const SECRET_KEY_ENV: &str = "SCHEDULER_DVM_SECRET_KEY";
 
 /// Static configuration: what must not change from the admin UI.
@@ -23,6 +25,9 @@ pub struct Config {
     /// Bearer token for `/metrics`. Without one, `/metrics` is not served.
     #[serde(default)]
     pub metrics_token: Option<String>,
+    /// SOCKS5 proxy for scheduled events, such as Tor: `socks5://127.0.0.1:9050`.
+    #[serde(default)]
+    pub publish_proxy: Option<String>,
     #[serde(default)]
     pub admin: AdminConfig,
 }
@@ -73,6 +78,9 @@ impl Config {
         if let Ok(token) = std::env::var("SCHEDULER_DVM_METRICS_TOKEN") {
             self.metrics_token = Some(token).filter(|t| !t.is_empty());
         }
+        if let Ok(proxy) = std::env::var("SCHEDULER_DVM_PUBLISH_PROXY") {
+            self.publish_proxy = Some(proxy).filter(|p| !p.is_empty());
+        }
         Ok(())
     }
 
@@ -86,7 +94,12 @@ impl Config {
         if self.metrics_token.as_ref().is_some_and(|t| t.len() < 16) {
             bail!("metrics_token must have at least 16 characters");
         }
+        self.publish_proxy()?;
         Ok(())
+    }
+
+    pub fn publish_proxy(&self) -> anyhow::Result<Option<Proxy>> {
+        self.publish_proxy.as_deref().map(Proxy::parse).transpose()
     }
 
     pub fn admin_keys(&self) -> anyhow::Result<Vec<PublicKey>> {

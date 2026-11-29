@@ -7,6 +7,7 @@ use common::*;
 use nostr::prelude::*;
 use scheduler_dvm::clock::OffsetClock;
 use scheduler_dvm::lifecycle::MISSED;
+use scheduler_dvm::settings::Settings;
 use scheduler_dvm::store::JobState;
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -138,6 +139,48 @@ async fn auth_required_without_a_challenge_is_final() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(target.received(&event.id).len(), 1);
     assert!(target.authenticated().is_empty());
+}
+
+#[tokio::test]
+async fn publishes_through_the_proxy_apart_from_the_dvm_events() {
+    let proxy = SocksProxy::start().await;
+    let (a, b) = (TargetRelay::start(Reply::Accept).await, TargetRelay::start(Reply::Accept).await);
+    let settings = Settings { announce_relays: vec![a.url.clone()], ..test_settings() };
+    let t = TestDvm::start_with_config(settings, |config| config.publish_proxy = Some(proxy.url.clone())).await;
+    let keys = Keys::generate();
+    let mut c = t.client(&keys).await;
+    let id = new_job_id();
+    let event = note(&keys, "via the proxy");
+    let request = job_request(&keys, &t.pubkey(), &payload(&id, now() + 2, &event, &[&a.url, &b.url]));
+    assert!(c.publish(&request).await.0);
+
+    assert!(c.wait_feedback(&id, "published", WAIT).await.is_some());
+    let announced = eventually(WAIT, || async { a.events().iter().any(|e| e.kind == Kind::from(31990)) }).await;
+    assert!(announced, "the DVM's own events still reach the relay");
+    let connections = proxy.connections();
+    let mut targets: Vec<String> = connections.iter().map(|(_, target)| format!("ws://{target}")).collect();
+    targets.sort();
+    let mut expected = vec![a.url.clone(), b.url.clone()];
+    expected.sort();
+    assert_eq!(targets, expected, "only scheduled events go through the proxy");
+    assert_ne!(connections[0].0, connections[1].0, "one Tor circuit per connection");
+}
+
+#[tokio::test]
+async fn never_falls_back_to_a_direct_connection() {
+    let target = TargetRelay::start(Reply::Accept).await;
+    let down = unreachable_url().await.replace("ws://", "socks5://");
+    let t = TestDvm::start_with_config(test_settings(), |config| config.publish_proxy = Some(down)).await;
+    let keys = Keys::generate();
+    let mut c = t.client(&keys).await;
+    let id = new_job_id();
+    let event = note(&keys, "proxy down");
+    let request = job_request(&keys, &t.pubkey(), &payload(&id, now() + 2, &event, &[&target.url]));
+    assert!(c.publish(&request).await.0);
+
+    let entry = c.wait_feedback(&id, "failed", WAIT).await.expect("failed feedback");
+    assert!(entry.message.unwrap().contains("proxy connection failed"));
+    assert!(target.received(&event.id).is_empty());
 }
 
 #[tokio::test]

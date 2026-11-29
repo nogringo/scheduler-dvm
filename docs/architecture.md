@@ -193,7 +193,9 @@ Relay answers are classified as follows:
 | `OK false` with `invalid:`, `blocked:`, `pow:`, `restricted:`, `auth-required:` | rejected, no retry (`auth-required:` only gets here once NIP-42 failed, see below) |
 | `OK false` with `rate-limited:`, `error:`, an unknown prefix or none, timeout, connection failure | retry |
 
-**NIP-42.** When a relay refuses an event with `auth-required:`, the pool answers the challenge the relay sent with a throwaway key, never the DVM's, so target relays cannot tie what the DVM publishes to it. Once the relay accepts the AUTH, the event is sent again on the same connection. The refusal is final when the relay sent no challenge, refuses the AUTH, or answers `auth-required:` again once authenticated (a relay that wants the event's author, for example). This opens relays that only want an authenticated client.
+**NIP-42.** When a relay refuses an event with `auth-required:`, the pool answers the challenge the relay sent with a throwaway key, never the DVM's, so target relays cannot tie what the DVM publishes to its key. Once the relay accepts the AUTH, the event is sent again on the same connection. The refusal is final when the relay sent no challenge, refuses the AUTH, or answers `auth-required:` again once authenticated (a relay that wants the event's author, for example). This opens relays that only want an authenticated client.
+
+**Proxy.** Without one, target relays see the DVM's IP address, the one its domain resolves to, and can tell which events it publishes. With `publish_proxy` set to a SOCKS5 url, such as a Tor daemon at `socks5://127.0.0.1:9050`, the publisher reaches target relays through it. Each connection sends new random SOCKS credentials, so Tor gives it its own circuit (`IsolateSOCKSAuth`) and the relays see exit addresses unrelated to each other. When the proxy is down, the attempt fails and is retried like any connection failure: the publisher never falls back to a direct connection. The DVM's own events (feedback, announcements) go through a second pool, connected directly: they are signed by the DVM key anyway, and a connection shared with scheduled events would link them. Some relays refuse or throttle Tor exits, and a new circuit takes a few seconds, which the prewarm absorbs. The proxy hides the address only: an event that arrives right after a round second with an old `created_at` still looks scheduled.
 
 The pool resolves the relay's hostname itself and connects to the checked address, so a target relay cannot point the DVM at a private network (section 8), even through DNS rebinding.
 
@@ -344,7 +346,7 @@ Defaults, all editable from the admin except the event size and the `error` caps
 
 Setting `max_pending_jobs` or `requests_per_minute` to 0 removes that limit. Pubkeys cost nothing, so the per-requester limits slow down a careless or greedy client, not a determined attacker: the per-connection limiter and IP blocks are the answer there.
 
-Anyone can make the DVM open a connection to a URL of their choice, so private targets are refused twice: a URL naming `localhost` or a private address is rejected on arrival with an `invalid:` answer, and the publisher only connects to the public addresses a hostname resolves to.
+Anyone can make the DVM open a connection to a URL of their choice, so private targets are refused twice: a URL naming `localhost` or a private address is rejected on arrival with an `invalid:` answer, and the publisher only connects to the public addresses a hostname resolves to. Through a proxy, the DVM still resolves and checks the address itself, then hands the proxy that address, never the hostname: `socks5h://` is refused for that reason.
 
 Bans are managed from the admin or through NIP-86. Banning a pubkey cancels its scheduled jobs and refuses its new requests. Banning a request cancels its job and deletes it from the event store. A blocked IP address cannot connect to the relay (403 at the HTTP level) nor write through a connection opened before the block. Payment is out of scope for v1. A later version could add a NIP-90 `payment-required` step.
 
@@ -360,13 +362,14 @@ secret_key_file = "/etc/scheduler-dvm/secret.key"
 admins = ["npub1..."]
 trust_proxy_headers = true
 metrics_token = "..."   # optional, serves /metrics to this bearer token
+publish_proxy = "socks5://127.0.0.1:9050"   # optional, see section 4.7
 
 [admin]
 allow_content_reveal = true
 session_hours = 12
 ```
 
-Environment variables override `listen`, `public_url`, `data_dir`, `admins` (comma separated), `trust_proxy_headers` and `metrics_token`, all prefixed with `SCHEDULER_DVM_`. That is enough to run the Docker image without writing a file.
+Environment variables override `listen`, `public_url`, `data_dir`, `admins` (comma separated), `trust_proxy_headers`, `metrics_token` and `publish_proxy`, all prefixed with `SCHEDULER_DVM_`. That is enough to run the Docker image without writing a file.
 
 Runtime settings live in SQLite and are edited from the admin:
 

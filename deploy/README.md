@@ -14,6 +14,28 @@ The image is published to `ghcr.io/nogringo/scheduler-dvm` for `linux/amd64` and
 
 The image runs as a non-root user on a distroless base. The main static settings can come from `SCHEDULER_DVM_*` variables, listed at the top of `config.example.toml` in the repository root. For the others, mount your own file at `/etc/scheduler-dvm/config.toml`.
 
+### Publishing through Tor
+
+Target relays see the address scheduled events come from, so they can tell which events the DVM publishes. To hide it, run Tor beside the DVM and point `SCHEDULER_DVM_PUBLISH_PROXY` at it. Add to `compose.yaml`:
+
+```yaml
+services:
+  tor:
+    build:
+      dockerfile_inline: |
+        FROM alpine:3
+        RUN apk add --no-cache tor
+        USER tor
+        ENTRYPOINT ["tor", "--SocksPort", "0.0.0.0:9050"]
+    restart: unless-stopped
+
+  scheduler-dvm:
+    environment:
+      SCHEDULER_DVM_PUBLISH_PROXY: socks5://tor:9050
+```
+
+Do not publish port 9050: the DVM reaches Tor over the compose network. While Tor is down, publications fail and are retried, never sent directly. Some relays refuse Tor exits: the admin's relay page shows the target relays that keep failing.
+
 ## systemd
 
 1. Build the admin app (`npm ci && npm run build` in `admin/`), then the binary (`cargo build --release`). Copy `target/release/scheduler-dvm` to `/usr/local/bin/`.

@@ -7,7 +7,7 @@ It implements the [Scheduler DVM spec](https://openspecs.uid.ovh/spec/npub1kg4sd
 ## Highlights
 
 - **Reliable.** An `OK true` means the job is on disk. Jobs survive restarts and crashes, every target relay is retried for up to 2 hours, and a cancelled job is never published, even when the cancellation arrives at the scheduled second.
-- **Private.** The scheduled event stays encrypted (NIP-44) inside the request, at rest too. Requests go to the DVM's own relay instead of public ones, and only their author can read them back, after NIP-42 authentication.
+- **Private.** The scheduled event stays encrypted (NIP-44) inside the request, at rest too. Requests go to the DVM's own relay instead of public ones, and only their author can read them back, after NIP-42 authentication. Scheduled events can go out through Tor, so target relays do not see the DVM's address.
 - **Works with any client.** The DVM also listens to public relays as a fallback inbox, with negentropy (NIP-77) to catch what a subscription misses. It announces itself with kinds 0, 10002 and 31990 (NIP-89).
 - **Any signed event.** Notes, long-form articles, reactions, gift wraps: the DVM checks the signature, not the author or the kind.
 - **Easy to host.** One static binary or a small distroless image (amd64 and arm64). SQLite and LMDB, no external database. Prometheus metrics and a health check.

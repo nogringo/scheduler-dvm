@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,7 @@ use scheduler_dvm::settings::Settings;
 use scheduler_dvm::store::{JobRow, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -198,6 +199,65 @@ impl TargetRelay {
     }
 }
 
+/// A SOCKS5 proxy that records the username and target of each connection.
+#[derive(Clone)]
+pub struct SocksProxy {
+    pub url: String,
+    connections: Arc<Mutex<Vec<(String, SocketAddr)>>>,
+}
+
+impl SocksProxy {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Self { url: format!("socks5://{}", listener.local_addr().unwrap()), connections: Arc::default() };
+        let server = proxy.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let server = server.clone();
+                tokio::spawn(async move { server.serve(stream).await });
+            }
+        });
+        proxy
+    }
+
+    async fn serve(&self, mut client: TcpStream) -> std::io::Result<()> {
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await?;
+        let mut methods = vec![0u8; greeting[1] as usize];
+        client.read_exact(&mut methods).await?;
+        let mut username = String::new();
+        if methods.contains(&2) {
+            client.write_all(&[5, 2]).await?;
+            let [_version, length] = [client.read_u8().await?, client.read_u8().await?];
+            let mut user = vec![0u8; length as usize];
+            client.read_exact(&mut user).await?;
+            let mut password = vec![0u8; client.read_u8().await? as usize];
+            client.read_exact(&mut password).await?;
+            username = String::from_utf8_lossy(&user).into_owned();
+            client.write_all(&[1, 0]).await?;
+        } else {
+            client.write_all(&[5, 0]).await?;
+        }
+        let mut request = [0u8; 4];
+        client.read_exact(&mut request).await?;
+        let ip = match request[3] {
+            1 => IpAddr::from(client.read_u32().await?.to_be_bytes()),
+            4 => IpAddr::from(client.read_u128().await?.to_be_bytes()),
+            // A hostname would reach the proxy unchecked: refused (address type not supported).
+            _ => return client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await,
+        };
+        let target = SocketAddr::new(ip, client.read_u16().await?);
+        self.connections.lock().unwrap().push((username, target));
+        let mut upstream = TcpStream::connect(target).await?;
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut upstream).await.map(|_| ())
+    }
+
+    pub fn connections(&self) -> Vec<(String, SocketAddr)> {
+        self.connections.lock().unwrap().clone()
+    }
+}
+
 pub async fn unreachable_url() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -219,6 +279,7 @@ pub fn test_config(dir: &Path, listen: SocketAddr) -> Config {
         admins: vec![],
         trust_proxy_headers: false,
         metrics_token: None,
+        publish_proxy: None,
         admin: AdminConfig::default(),
     }
 }
@@ -248,6 +309,10 @@ impl TestDvm {
 
     pub async fn start_with_clock(settings: Settings, clock: SharedClock) -> Self {
         Self::launch(settings, clock, Keys::generate(), |_| {}).await
+    }
+
+    pub async fn start_with_config(settings: Settings, tweak: impl FnOnce(&mut Config)) -> Self {
+        Self::launch(settings, Arc::new(SystemClock), Keys::generate(), tweak).await
     }
 
     /// With these admins, and a chance to adjust the static config.
