@@ -18,10 +18,11 @@ use crate::net;
 use crate::settings::SharedSettings;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Reply = oneshot::Sender<Outcome>;
 
 enum Command {
     Warm,
-    Publish { event: Event, reply: oneshot::Sender<Outcome> },
+    Publish { event: Event, reply: Reply },
 }
 
 /// One long-lived connection per target relay, opened on demand and closed when idle.
@@ -70,20 +71,19 @@ impl Pool {
 }
 
 async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: SharedSettings) {
-    let mut waiting: HashMap<EventId, Vec<oneshot::Sender<Outcome>>> = HashMap::new();
-    let mut conn: Option<(SplitSink<Ws, Message>, SplitStream<Ws>)> = None;
+    let mut conn: Option<Connection> = None;
     let mut last_used = Instant::now();
 
     loop {
         let idle = Duration::from_secs(settings.get().idle_connection_secs);
 
-        let Some((sink, stream)) = conn.as_mut() else {
+        let Some(connection) = conn.as_mut() else {
             let command = match timeout(idle, rx.recv()).await {
                 Ok(Some(command)) => command,
                 _ => return close(rx),
             };
-            match connect(&url, &settings).await {
-                Ok(ws) => conn = Some(ws.split()),
+            let connection = match connect(&url, &settings).await {
+                Ok(ws) => conn.insert(Connection::new(ws)),
                 Err(error) => {
                     // Everyone queued behind this attempt gets the same answer instead of reconnecting in turn.
                     fail(command, &error);
@@ -92,10 +92,9 @@ async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: Sha
                     }
                     continue;
                 }
-            }
-            let (sink, _) = conn.as_mut().unwrap();
-            if let Err(error) = handle(command, sink, &mut waiting, &mut last_used).await {
-                drop_connection(&mut conn, &mut waiting, &error);
+            };
+            if let Err(error) = handle(command, connection, &mut last_used).await {
+                drop_connection(&mut conn, &error);
             }
             continue;
         };
@@ -103,24 +102,25 @@ async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: Sha
         tokio::select! {
             command = rx.recv() => {
                 let Some(command) = command else { return };
-                if let Err(error) = handle(command, sink, &mut waiting, &mut last_used).await {
-                    drop_connection(&mut conn, &mut waiting, &error);
+                if let Err(error) = handle(command, connection, &mut last_used).await {
+                    drop_connection(&mut conn, &error);
                 }
             }
-            frame = stream.next() => match frame {
-                Some(Ok(Message::Text(text))) => resolve(&text, &mut waiting),
+            frame = connection.stream.next() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    if let Err(error) = connection.receive(&text, &url).await {
+                        drop_connection(&mut conn, &error);
+                    }
+                }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                    drop_connection(&mut conn, &mut waiting, "connection closed by the relay");
+                    drop_connection(&mut conn, "connection closed by the relay");
                 }
                 Some(Ok(_)) => {}
             },
             _ = sleep(Duration::from_secs(5)) => {
-                waiting.retain(|_, replies| {
-                    replies.retain(|r| !r.is_closed());
-                    !replies.is_empty()
-                });
-                if waiting.is_empty() && last_used.elapsed() > idle {
-                    let _ = sink.close().await;
+                connection.forget_abandoned();
+                if connection.is_idle() && last_used.elapsed() > idle {
+                    let _ = connection.sink.close().await;
                     return close(rx);
                 }
             }
@@ -128,43 +128,169 @@ async fn run_actor(url: RelayUrl, mut rx: mpsc::Receiver<Command>, settings: Sha
     }
 }
 
-async fn handle(
-    command: Command,
-    sink: &mut SplitSink<Ws, Message>,
-    waiting: &mut HashMap<EventId, Vec<oneshot::Sender<Outcome>>>,
-    last_used: &mut Instant,
-) -> Result<(), String> {
+async fn handle(command: Command, connection: &mut Connection, last_used: &mut Instant) -> Result<(), String> {
     let Command::Publish { event, reply } = command else {
         return Ok(());
     };
     *last_used = Instant::now();
-    let frame = json!(["EVENT", event]).to_string();
-    if let Err(e) = sink.send(Message::text(frame)).await {
-        let error = format!("send failed: {e}");
-        let _ = reply.send(Outcome::Unreachable(error.clone()));
-        return Err(error);
-    }
-    waiting.entry(event.id).or_default().push(reply);
-    Ok(())
+    connection.publish(event, vec![reply]).await
 }
 
-fn resolve(text: &str, waiting: &mut HashMap<EventId, Vec<oneshot::Sender<Outcome>>>) {
-    let Ok(Value::Array(msg)) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
-    if msg.first().and_then(Value::as_str) != Some("OK") {
-        return;
+struct Connection {
+    sink: SplitSink<Ws, Message>,
+    stream: SplitStream<Ws>,
+    sent: HashMap<EventId, Pending>,
+    challenge: Option<String>,
+    auth: AuthState,
+    /// Refused with `auth-required:`, sent again once the relay accepts the AUTH.
+    held: Vec<(Pending, String)>,
+}
+
+struct Pending {
+    event: Event,
+    replies: Vec<Reply>,
+    /// Sent on an authenticated connection, so another `auth-required:` is final.
+    authenticated: bool,
+}
+
+#[derive(PartialEq)]
+enum AuthState {
+    None,
+    Sent(EventId),
+    Accepted,
+    Refused,
+}
+
+impl Connection {
+    fn new(ws: Ws) -> Self {
+        let (sink, stream) = ws.split();
+        Self { sink, stream, sent: HashMap::new(), challenge: None, auth: AuthState::None, held: Vec::new() }
     }
-    let (Some(id), Some(accepted)) = (
-        msg.get(1).and_then(Value::as_str).and_then(|id| EventId::from_hex(id).ok()),
-        msg.get(2).and_then(Value::as_bool),
-    ) else {
-        return;
-    };
-    let message = msg.get(3).and_then(Value::as_str).unwrap_or_default().to_string();
-    for reply in waiting.remove(&id).unwrap_or_default() {
-        let outcome = if accepted { Outcome::Accepted(message.clone()) } else { Outcome::Rejected(message.clone()) };
-        let _ = reply.send(outcome);
+
+    async fn send(&mut self, frame: Value) -> Result<(), String> {
+        self.sink.send(Message::text(frame.to_string())).await.map_err(|e| format!("send failed: {e}"))
+    }
+
+    async fn publish(&mut self, event: Event, replies: Vec<Reply>) -> Result<(), String> {
+        let frame = json!(["EVENT", event]);
+        let authenticated = self.auth == AuthState::Accepted;
+        self.sent
+            .entry(event.id)
+            .or_insert_with(|| Pending { event, replies: Vec::new(), authenticated })
+            .replies
+            .extend(replies);
+        self.send(frame).await
+    }
+
+    async fn receive(&mut self, text: &str, url: &RelayUrl) -> Result<(), String> {
+        let Ok(Value::Array(msg)) = serde_json::from_str::<Value>(text) else {
+            return Ok(());
+        };
+        match msg.first().and_then(Value::as_str) {
+            Some("AUTH") => {
+                self.challenge = msg.get(1).and_then(Value::as_str).map(String::from);
+                Ok(())
+            }
+            Some("OK") => {
+                let (Some(id), Some(accepted)) = (
+                    msg.get(1).and_then(Value::as_str).and_then(|id| EventId::from_hex(id).ok()),
+                    msg.get(2).and_then(Value::as_bool),
+                ) else {
+                    return Ok(());
+                };
+                let message = msg.get(3).and_then(Value::as_str).unwrap_or_default().to_string();
+                self.answered(id, accepted, message, url).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn answered(&mut self, id: EventId, accepted: bool, message: String, url: &RelayUrl) -> Result<(), String> {
+        if self.auth == AuthState::Sent(id) {
+            return self.authenticated(accepted, &message, url).await;
+        }
+        let Some(pending) = self.sent.remove(&id) else {
+            return Ok(());
+        };
+        if accepted {
+            pending.resolve(Outcome::Accepted(message));
+        } else if pending.authenticated || MachineReadablePrefix::parse(&message) != Some(MachineReadablePrefix::AuthRequired) {
+            pending.resolve(Outcome::Rejected(message));
+        } else {
+            return self.authenticate(pending, message, url).await;
+        }
+        Ok(())
+    }
+
+    /// NIP-42 with a throwaway key, never the DVM's, so target relays cannot tie what it publishes to it.
+    async fn authenticate(&mut self, pending: Pending, refusal: String, url: &RelayUrl) -> Result<(), String> {
+        match self.auth {
+            AuthState::Accepted => return self.publish(pending.event, pending.replies).await,
+            AuthState::Refused => {
+                pending.resolve(Outcome::Rejected(refusal));
+                return Ok(());
+            }
+            AuthState::Sent(_) => {
+                self.held.push((pending, refusal));
+                return Ok(());
+            }
+            AuthState::None => {}
+        }
+        // NIP-42 relays send their challenge before they refuse: without one there is nothing to answer.
+        let Some(challenge) = self.challenge.clone() else {
+            pending.resolve(Outcome::Rejected(refusal));
+            return Ok(());
+        };
+        let auth = nip42::ClientAuthentication::new(challenge, url.clone())
+            .into_event_builder()
+            .finalize(&Keys::generate())
+            .map_err(|e| format!("AUTH signing failed: {e}"))?;
+        self.auth = AuthState::Sent(auth.id);
+        self.held.push((pending, refusal));
+        self.send(json!(["AUTH", auth])).await
+    }
+
+    async fn authenticated(&mut self, accepted: bool, message: &str, url: &RelayUrl) -> Result<(), String> {
+        let mut held = std::mem::take(&mut self.held).into_iter();
+        if !accepted {
+            tracing::info!("{url} refused the AUTH: {message}");
+            self.auth = AuthState::Refused;
+            for (pending, refusal) in held {
+                pending.resolve(Outcome::Rejected(refusal));
+            }
+            return Ok(());
+        }
+        self.auth = AuthState::Accepted;
+        while let Some((pending, _)) = held.next() {
+            if let Err(error) = self.publish(pending.event, pending.replies).await {
+                self.held.extend(held);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_abandoned(&mut self) {
+        self.sent.retain(|_, pending| pending.keep_open());
+        self.held.retain_mut(|(pending, _)| pending.keep_open());
+    }
+
+    fn is_idle(&self) -> bool {
+        self.sent.is_empty() && self.held.is_empty()
+    }
+}
+
+impl Pending {
+    fn resolve(self, outcome: Outcome) {
+        for reply in self.replies {
+            let _ = reply.send(outcome.clone());
+        }
+    }
+
+    /// Drops the replies nobody waits for anymore, and says whether some are left.
+    fn keep_open(&mut self) -> bool {
+        self.replies.retain(|r| !r.is_closed());
+        !self.replies.is_empty()
     }
 }
 
@@ -174,16 +300,13 @@ fn fail(command: Command, error: &str) {
     }
 }
 
-fn drop_connection(
-    conn: &mut Option<(SplitSink<Ws, Message>, SplitStream<Ws>)>,
-    waiting: &mut HashMap<EventId, Vec<oneshot::Sender<Outcome>>>,
-    error: &str,
-) {
-    *conn = None;
-    for (_, replies) in waiting.drain() {
-        for reply in replies {
-            let _ = reply.send(Outcome::Unreachable(error.to_string()));
-        }
+fn drop_connection(conn: &mut Option<Connection>, error: &str) {
+    let Some(connection) = conn.take() else {
+        return;
+    };
+    let held = connection.held.into_iter().map(|(pending, _)| pending);
+    for pending in connection.sent.into_values().chain(held) {
+        pending.resolve(Outcome::Unreachable(error.to_string()));
     }
 }
 

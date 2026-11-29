@@ -84,6 +84,63 @@ async fn fails_when_every_relay_refuses() {
 }
 
 #[tokio::test]
+async fn authenticates_with_a_throwaway_key_when_a_relay_asks() {
+    let t = TestDvm::start(test_settings()).await;
+    let target = TargetRelay::with_auth(AuthRule::AnyKey, Reply::Accept).await;
+    let keys = Keys::generate();
+    let mut c = t.client(&keys).await;
+    let id = new_job_id();
+    let event = note(&keys, "members only");
+    let request = job_request(&keys, &t.pubkey(), &payload(&id, now() + 2, &event, &[&target.url]));
+    assert!(c.publish(&request).await.0);
+
+    let entry = c.wait_feedback(&id, "published", WAIT).await.expect("published feedback");
+    assert_eq!(entry.message.as_deref(), Some("accepted by 1/1 relays"));
+    assert_eq!(target.received(&event.id).len(), 2, "sent again once authenticated");
+    let signers = target.authenticated();
+    assert_eq!(signers.len(), 1);
+    assert!(signers[0] != t.pubkey() && signers[0] != keys.public_key(), "a throwaway key, not the DVM's");
+    let deliveries = t.dvm.store.deliveries(&request.id).await.unwrap();
+    let outcomes: Vec<_> = deliveries.iter().map(|d| (d.attempt, d.outcome.as_str())).collect();
+    assert_eq!(outcomes, [(1, "accepted")]);
+}
+
+#[tokio::test]
+async fn auth_required_once_authenticated_is_final() {
+    let t = TestDvm::start(test_settings()).await;
+    let target = TargetRelay::with_auth(AuthRule::Author, Reply::Accept).await;
+    let keys = Keys::generate();
+    let mut c = t.client(&keys).await;
+    let id = new_job_id();
+    let event = note(&keys, "author only");
+    let request = job_request(&keys, &t.pubkey(), &payload(&id, now() + 2, &event, &[&target.url]));
+    assert!(c.publish(&request).await.0);
+
+    let entry = c.wait_feedback(&id, "failed", WAIT).await.expect("failed feedback");
+    assert!(entry.message.unwrap().contains("auth-required: authenticate first"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(target.received(&event.id).len(), 2, "not retried after the authenticated refusal");
+    assert_eq!(target.authenticated().len(), 1);
+}
+
+#[tokio::test]
+async fn auth_required_without_a_challenge_is_final() {
+    let t = TestDvm::start(test_settings()).await;
+    let target = TargetRelay::start(Reply::Reject("auth-required: no challenge here")).await;
+    let keys = Keys::generate();
+    let mut c = t.client(&keys).await;
+    let id = new_job_id();
+    let event = note(&keys, "no challenge");
+    let request = job_request(&keys, &t.pubkey(), &payload(&id, now() + 2, &event, &[&target.url]));
+    assert!(c.publish(&request).await.0);
+
+    assert!(c.wait_feedback(&id, "failed", WAIT).await.is_some());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(target.received(&event.id).len(), 1);
+    assert!(target.authenticated().is_empty());
+}
+
+#[tokio::test]
 async fn retries_rate_limited_relays() {
     let t = TestDvm::start(test_settings()).await;
     let target = TargetRelay::scripted(vec![Reply::Reject("rate-limited: slow down")], Reply::Accept).await;

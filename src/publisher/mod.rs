@@ -50,8 +50,8 @@ impl Outcome {
         }
     }
 
-    /// A relay that refused the event on purpose is not asked again. The DVM cannot
-    /// authenticate as the event's author, so `auth-required:` is final too.
+    /// A relay that refused the event on purpose is not asked again. The pool already
+    /// answered `auth-required:` with NIP-42, so one that gets here is final too.
     pub fn is_retryable(&self) -> bool {
         if self.is_accepted() {
             return false;

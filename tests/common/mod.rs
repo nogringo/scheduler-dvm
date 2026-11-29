@@ -78,13 +78,23 @@ pub enum Reply {
     Silent,
 }
 
+/// What a target relay asks of NIP-42 before it takes an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthRule {
+    None,
+    AnyKey,
+    Author,
+}
+
 /// A relay the DVM publishes to. Replies follow the script, then the fallback.
 #[derive(Clone)]
 pub struct TargetRelay {
     pub url: String,
     received: Arc<Mutex<Vec<(Event, u64)>>>,
+    authenticated: Arc<Mutex<Vec<PublicKey>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
     fallback: Reply,
+    auth: AuthRule,
 }
 
 impl TargetRelay {
@@ -93,12 +103,23 @@ impl TargetRelay {
     }
 
     pub async fn scripted(script: Vec<Reply>, fallback: Reply) -> Self {
+        Self::launch(script, fallback, AuthRule::None).await
+    }
+
+    /// Refuses events with `auth-required:` until the rule is met, sending a challenge first.
+    pub async fn with_auth(auth: AuthRule, fallback: Reply) -> Self {
+        Self::launch(vec![], fallback, auth).await
+    }
+
+    async fn launch(script: Vec<Reply>, fallback: Reply, auth: AuthRule) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Self {
             url: format!("ws://{}", listener.local_addr().unwrap()),
             received: Arc::default(),
+            authenticated: Arc::default(),
             script: Arc::new(Mutex::new(script.into())),
             fallback,
+            auth,
         };
         let server = relay.clone();
         tokio::spawn(async move {
@@ -114,22 +135,45 @@ impl TargetRelay {
         let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };
+        let challenge = new_job_id();
+        let mut signer: Option<PublicKey> = None;
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(text) = msg else { continue };
             let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
-            if value[0] != "EVENT" {
-                continue;
-            }
             let Ok(event) = serde_json::from_value::<Event>(value[1].clone()) else { continue };
-            self.received.lock().unwrap().push((event.clone(), now_ms()));
-            let reply = self.script.lock().unwrap().pop_front().unwrap_or_else(|| self.fallback.clone());
-            let ok = match reply {
-                Reply::Accept => json!(["OK", event.id, true, ""]),
-                Reply::Reject(message) => json!(["OK", event.id, false, message]),
-                Reply::Silent => continue,
+            let frames = match value[0].as_str() {
+                Some("AUTH") => {
+                    let url = RelayUrl::parse(&self.url).unwrap();
+                    let valid = event.verify().is_ok() && nip42::is_valid_auth_event(&event, &url, &challenge);
+                    if valid {
+                        signer = Some(event.pubkey);
+                        self.authenticated.lock().unwrap().push(event.pubkey);
+                    }
+                    vec![json!(["OK", event.id, valid, if valid { "" } else { "invalid: bad AUTH" }])]
+                }
+                Some("EVENT") => {
+                    self.received.lock().unwrap().push((event.clone(), now_ms()));
+                    let allowed = match self.auth {
+                        AuthRule::None => true,
+                        AuthRule::AnyKey => signer.is_some(),
+                        AuthRule::Author => signer == Some(event.pubkey),
+                    };
+                    if !allowed {
+                        vec![json!(["AUTH", challenge]), json!(["OK", event.id, false, "auth-required: authenticate first"])]
+                    } else {
+                        match self.script.lock().unwrap().pop_front().unwrap_or_else(|| self.fallback.clone()) {
+                            Reply::Accept => vec![json!(["OK", event.id, true, ""])],
+                            Reply::Reject(message) => vec![json!(["OK", event.id, false, message])],
+                            Reply::Silent => vec![],
+                        }
+                    }
+                }
+                _ => continue,
             };
-            if ws.send(Message::text(ok.to_string())).await.is_err() {
-                return;
+            for frame in frames {
+                if ws.send(Message::text(frame.to_string())).await.is_err() {
+                    return;
+                }
             }
         }
     }
@@ -141,6 +185,11 @@ impl TargetRelay {
 
     pub fn events(&self) -> Vec<Event> {
         self.received.lock().unwrap().iter().map(|(e, _)| e.clone()).collect()
+    }
+
+    /// The pubkeys that passed NIP-42 on this relay.
+    pub fn authenticated(&self) -> Vec<PublicKey> {
+        self.authenticated.lock().unwrap().clone()
     }
 
     pub async fn wait_for(&self, id: &EventId, timeout: Duration) -> Option<u64> {

@@ -190,8 +190,10 @@ Relay answers are classified as follows:
 | Answer | Outcome |
 |---|---|
 | `OK true`, or any answer starting with `duplicate:` | accepted |
-| `OK false` with `invalid:`, `blocked:`, `pow:`, `restricted:`, `auth-required:` | rejected, no retry (the DVM cannot authenticate as the event's author) |
+| `OK false` with `invalid:`, `blocked:`, `pow:`, `restricted:`, `auth-required:` | rejected, no retry (`auth-required:` only gets here once NIP-42 failed, see below) |
 | `OK false` with `rate-limited:`, `error:`, an unknown prefix or none, timeout, connection failure | retry |
+
+**NIP-42.** When a relay refuses an event with `auth-required:`, the pool answers the challenge the relay sent with a throwaway key, never the DVM's, so target relays cannot tie what the DVM publishes to it. Once the relay accepts the AUTH, the event is sent again on the same connection. The refusal is final when the relay sent no challenge, refuses the AUTH, or answers `auth-required:` again once authenticated (a relay that wants the event's author, for example). This opens relays that only want an authenticated client.
 
 The pool resolves the relay's hostname itself and connects to the checked address, so a target relay cannot point the DVM at a private network (section 8), even through DNS rebinding.
 
