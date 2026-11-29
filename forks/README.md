@@ -25,4 +25,4 @@ See the changes against the published crate:
 diff -ru ~/.cargo/registry/src/index.crates.io-*/nostr-sdk-0.45.7/src forks/nostr-sdk/src
 ```
 
-When upstream releases `relay_url`, that change can go. The other three are the ones to propose upstream.
+Every change is on its way upstream, tracked in [nostrdevkit/nostr#1518](https://github.com/nostrdevkit/nostr/issues/1518). Merged into `master`: `relay_url`, the log level ([#1523](https://github.com/nostrdevkit/nostr/pull/1523)) and the AUTH challenge on `auth-required` (commit `e0b6c4a`). In review: the public key, passed as a `PolicyContext` instead of an extra argument ([#1524](https://github.com/nostrdevkit/nostr/pull/1524)), and the `OnDemand` mode ([#1525](https://github.com/nostrdevkit/nostr/pull/1525)). Once a release has them all, the fork can go.

@@ -398,6 +398,7 @@ Counters live in memory and restart from zero with the process, as Prometheus ex
 ## 11. Deployment
 
 - A multi-stage `Dockerfile`: Node builds the admin, Rust on Alpine builds a static musl binary, and the image is distroless and runs as a non-root user. `/data` and `/keys` are separate volumes, so a copy of the data does not carry the key.
+- The `docker` workflow publishes the image to `ghcr.io/nogringo/scheduler-dvm` for amd64 and arm64, each built on a native runner: `main` on every push to the branch, `X.Y.Z`, `X.Y` and `latest` on every `vX.Y.Z` tag.
 - A reverse proxy handles TLS and websocket upgrades, for example Caddy with `reverse_proxy 127.0.0.1:7777`.
 - `deploy/` holds a Compose file (the DVM and Caddy), a hardened systemd unit (dynamic user, key passed with `LoadCredential`), a Caddyfile, a config for each, and a README with the steps.
 - Data directory contents:
@@ -443,6 +444,7 @@ scheduler-dvm/
   tests/             integration tests (in process, and the real binary for restarts)
   admin/             SvelteKit app (npm run build), built into admin/build and embedded
   Dockerfile
+  .github/workflows/ image publication to GHCR
   deploy/            Compose, systemd, Caddy, configs
   docs/
   spikes/
@@ -465,7 +467,7 @@ In rust-nostr's `LocalRelay`, found by the spike and fixed in our fork, [forks/n
 - The query and write policies did not receive the authenticated pubkey, so reads could not be limited to the author. They now do. A policy that answers `auth-required:` also makes the relay send a challenge, and a new `OnDemand` NIP-42 mode leaves the decision to the policies.
 - A client that disconnected without a close frame was logged at `ERROR` level, which flooded the operator's logs. It is now a debug message.
 
-The last two are still to propose upstream.
+Upstream status, tracked in [nostrdevkit/nostr#1518](https://github.com/nostrdevkit/nostr/issues/1518): the log level change ([#1523](https://github.com/nostrdevkit/nostr/pull/1523)) and the AUTH challenge on `auth-required:` are merged into `master`, the authenticated pubkey is in review as a `PolicyContext` argument ([#1524](https://github.com/nostrdevkit/nostr/pull/1524)), and the `OnDemand` mode is in review ([#1525](https://github.com/nostrdevkit/nostr/pull/1525)). None of it is released yet.
 
 In the spec, to propose upstream:
 

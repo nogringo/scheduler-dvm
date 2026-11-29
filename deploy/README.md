@@ -8,6 +8,10 @@ Two ways to run it: Docker Compose (the DVM and Caddy), or the binary under syst
 2. Create the DVM key. It lives in its own volume, apart from the data: `docker compose run --rm scheduler-dvm keygen --out /keys/secret.key`. The command prints the DVM's npub.
 3. Start everything: `docker compose up -d`.
 
+To update, run `docker compose pull && docker compose up -d`.
+
+The image is published to `ghcr.io/nogringo/scheduler-dvm` for `linux/amd64` and `linux/arm64`. `latest` and `X.Y.Z` follow the `vX.Y.Z` release tags, `main` follows the `main` branch, and `sha-<commit>` pins a single build. To build from source instead, replace `image:` with `build: ..` in `compose.yaml`.
+
 The image runs as a non-root user on a distroless base. The main static settings can come from `SCHEDULER_DVM_*` variables, listed at the top of `config.example.toml` in the repository root. For the others, mount your own file at `/etc/scheduler-dvm/config.toml`.
 
 ## systemd
