@@ -485,7 +485,6 @@ In the spec, to propose upstream:
 - What a cancellation that arrives after publication returns. Proposal: `error` with a message.
 - What happens to jobs missed during downtime. Proposal: `failed` with a `missed` message beyond a lateness threshold.
 - The meaning of `published` when only some relays accepted. Proposal: at least one, with counts in `message`.
-- The example `relays` list contains `wss://nos.lol`, which is dead.
 
 ## 15. Milestones
 
