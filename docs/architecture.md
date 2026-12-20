@@ -57,7 +57,7 @@ A single axum server owns the port. It dispatches on the request:
 - `GET /` with `Upgrade: websocket`: axum does the handshake and hands the upgraded stream to `LocalRelay::take_connection`.
 - `GET /` with `Accept: application/nostr+json`: the NIP-11 document, with the CORS headers NIP-11 requires (`OPTIONS /` answers preflights). `name`, `description` and `icon` come from the profile setting. `self` is the DVM's pubkey, `pubkey` the first configured admin (omitted when there is none). `limitation` gives the values the inbox relay enforces. There is no `software` field until the project has a homepage, since NIP-11 requires a URL there.
 - `POST /` with `Content-Type: application/nostr+json+rpc`: the NIP-86 relay management API, authorized with NIP-98.
-- `GET /`: a short landing page that says what the service is, its npub, and how to use it.
+- `GET /`: a short landing page that says what the service is, its npub and its `nprofile`, and how to use it.
 - `/admin/*`: the embedded admin app (static files).
 - `/api/admin/*`: the admin API (see 4.10).
 - `/healthz` and `/metrics` (section 10).
@@ -229,6 +229,8 @@ At boot, and whenever the operator changes them, the DVM publishes to its own re
 
 They are stored in the inbox relay and sent to the announcement relays at boot, then every `announce_interval_secs` (24 hours).
 
+A DVM with no announcement relay is reached through its `nprofile`, which carries its own relay: the kind 10002 is there. The landing page, the admin and the startup log show it.
+
 ### 4.10 Admin
 
 **Login.** The operator signs in with a NIP-07 extension or a NIP-46 remote signer (a `bunker://` address, or a `nostrconnect://` QR code asking only for `sign_event:27235`). For `nostrconnect://`, the relays are `wss://promenade.fiatjaf.com`, `wss://relay.ditto.pub` and `wss://relay.primal.net`. The login request is signed with NIP-98 (kind 27235). The server checks:
@@ -363,18 +365,19 @@ admins = ["npub1..."]
 trust_proxy_headers = true
 metrics_token = "..."   # optional, serves /metrics to this bearer token
 publish_proxy = "socks5://127.0.0.1:9050"   # optional, see section 4.7
+unlisted = false   # optional, starts with no intake relay and no announcement relay
 
 [admin]
 allow_content_reveal = true
 session_hours = 12
 ```
 
-Environment variables override `listen`, `public_url`, `data_dir`, `admins` (comma separated), `trust_proxy_headers`, `metrics_token` and `publish_proxy`, all prefixed with `SCHEDULER_DVM_`. That is enough to run the Docker image without writing a file.
+Environment variables override `listen`, `public_url`, `data_dir`, `admins` (comma separated), `trust_proxy_headers`, `metrics_token`, `publish_proxy` and `unlisted`, all prefixed with `SCHEDULER_DVM_`. That is enough to run the Docker image without writing a file.
 
 Runtime settings live in SQLite and are edited from the admin:
 
 - limits;
-- intake relays and announcement relays (both default to `wss://relay.primal.net` and `wss://relay.ditto.pub`), the intake margin and lookback, the negentropy and announcement intervals;
+- intake relays and announcement relays (both default to `wss://relay.primal.net` and `wss://relay.ditto.pub`, or to none with `unlisted`), the intake margin and lookback, the negentropy and announcement intervals;
 - retention and `max_lateness`;
 - the profile.
 

@@ -80,7 +80,7 @@
 			<h2>Announced on</h2>
 			<p class="muted">Where the DVM publishes its profile, its relay list and its NIP-89 handler.</p>
 			{#if data.announce.length === 0}
-				<p class="muted">Nowhere: the DVM is only discoverable through its own relay.</p>
+				<p class="muted">Nowhere: clients need the address shown on the Board.</p>
 			{:else}
 				<ul>
 					{#each data.announce as url (url)}<li>{url}</li>{/each}

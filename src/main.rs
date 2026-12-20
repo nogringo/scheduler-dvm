@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use nostr::prelude::*;
 use scheduler_dvm::clock::SystemClock;
 use scheduler_dvm::config::Config;
+use scheduler_dvm::context::nprofile;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -47,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
             let config = Config::load(&config)?;
             let keys = config.secret_key()?;
             println!("configuration ok, DVM {}", keys.public_key().to_bech32()?);
+            println!("address for clients: {}", nprofile(keys.public_key(), RelayUrl::parse(&config.public_url)?));
             Ok(())
         }
         Command::Keygen { out } => keygen(out),

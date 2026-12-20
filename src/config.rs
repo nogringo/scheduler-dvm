@@ -28,6 +28,9 @@ pub struct Config {
     /// SOCKS5 proxy for scheduled events, such as Tor: `socks5://127.0.0.1:9050`.
     #[serde(default)]
     pub publish_proxy: Option<String>,
+    /// Starts without public relays: neither announced on them nor listening to them.
+    #[serde(default)]
+    pub unlisted: bool,
     #[serde(default)]
     pub admin: AdminConfig,
 }
@@ -80,6 +83,9 @@ impl Config {
         }
         if let Ok(proxy) = std::env::var("SCHEDULER_DVM_PUBLISH_PROXY") {
             self.publish_proxy = Some(proxy).filter(|p| !p.is_empty());
+        }
+        if let Ok(unlisted) = std::env::var("SCHEDULER_DVM_UNLISTED") {
+            self.unlisted = unlisted.parse().context("SCHEDULER_DVM_UNLISTED must be true or false")?;
         }
         Ok(())
     }

@@ -71,7 +71,7 @@ pub fn nip11(dvm: &PublicKey, admin: Option<&PublicKey>, profile: &Profile, http
     doc
 }
 
-pub fn landing(npub: &str, public_url: &str, http_base: &str, profile: &Profile) -> String {
+pub fn landing(npub: &str, nprofile: &str, public_url: &str, http_base: &str, profile: &Profile) -> String {
     let name = escape(&profile.name);
     let about = escape(&profile.about);
     let picture = escape(&profile.picture_url(http_base));
@@ -80,7 +80,8 @@ pub fn landing(npub: &str, public_url: &str, http_base: &str, profile: &Profile)
          <img src=\"{picture}\" alt=\"\" width=96 height=96>\
          <h1>{name}</h1><p>{about}</p>\
          <p>Send kind 5905 job requests to <code>{public_url}</code>.</p>\
-         <p>DVM: <code>{npub}</code></p>"
+         <p>DVM: <code>{npub}</code></p>\
+         <p>Address to paste in a client: <code style=\"overflow-wrap:anywhere\">{nprofile}</code></p>"
     )
 }
 
@@ -147,7 +148,7 @@ async fn root(
     }
 
     let npub = ctx.keys.public_key().to_bech32().unwrap_or_default();
-    Html(landing(&npub, ctx.public_url.as_str(), &ctx.http_base, &profile)).into_response()
+    Html(landing(&npub, &ctx.nprofile(), ctx.public_url.as_str(), &ctx.http_base, &profile)).into_response()
 }
 
 async fn picture() -> Response {

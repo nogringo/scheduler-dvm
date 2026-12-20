@@ -6,7 +6,9 @@ Two ways to run it: Docker Compose (the DVM and Caddy), or the binary under syst
 
 1. In `compose.yaml`, set your domain in `SCHEDULER_DVM_PUBLIC_URL` and `DVM_DOMAIN`, and your npub in `SCHEDULER_DVM_ADMINS`.
 2. Create the DVM key. It lives in its own volume, apart from the data: `docker compose run --rm scheduler-dvm keygen --out /keys/secret.key`. The command prints the DVM's npub.
-3. Start everything: `docker compose up -d`.
+3. Start everything: `docker compose up -d`. The log gives the address of the DVM for clients, an `nprofile`, and the admin shows it too.
+
+For a DVM that only you use, set `SCHEDULER_DVM_UNLISTED` before the first start: see [A DVM for yourself](../README.md#a-dvm-for-yourself).
 
 To update, run `docker compose pull && docker compose up -d`.
 

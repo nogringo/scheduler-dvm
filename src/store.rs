@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use nostr::prelude::{EventId, PublicKey, RelayUrl, Timestamp};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sqlx::{QueryBuilder, Row, Sqlite};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
@@ -406,10 +406,12 @@ impl Store {
         Ok(())
     }
 
-    /// Stored values override the defaults, field by field.
-    pub async fn settings(&self) -> anyhow::Result<Settings> {
+    /// Stored values override the `initial` ones, field by field.
+    pub async fn settings(&self, initial: &Settings) -> anyhow::Result<Settings> {
         let rows = sqlx::query("SELECT key, value FROM settings").fetch_all(&self.pool).await?;
-        let mut map = Map::new();
+        let Value::Object(mut map) = serde_json::to_value(initial)? else {
+            bail!("settings must serialize to an object");
+        };
         for row in rows {
             let key: String = row.try_get("key")?;
             let value: String = row.try_get("value")?;

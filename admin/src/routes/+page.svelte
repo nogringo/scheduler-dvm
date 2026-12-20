@@ -7,6 +7,14 @@
 	let overview = $state<Overview | null>(null);
 	let next = $state<Job[]>([]);
 	let error = $state('');
+	let copied = $state(false);
+
+	async function copyAddress() {
+		if (!overview) return;
+		await navigator.clipboard.writeText(overview.nprofile);
+		copied = true;
+		setTimeout(() => (copied = false), 2000);
+	}
 
 	async function load() {
 		try {
@@ -132,6 +140,13 @@
 				{/if}
 				<p class="muted small">Running for {elapsed(overview.uptime_secs)}, version {overview.version}</p>
 			</section>
+
+			<section>
+				<h2>Address</h2>
+				<p class="muted">Paste it in a client to use this DVM, announced or not.</p>
+				<code class="address">{overview.nprofile}</code>
+				<button onclick={copyAddress}>{copied ? 'Address copied' : 'Copy the address'}</button>
+			</section>
 		</div>
 	{/if}
 </main>
@@ -240,7 +255,14 @@
 		color: var(--stop);
 		font-weight: 600;
 	}
-	.small {
+	.small,
+	.address {
 		font-size: var(--step--1);
+	}
+	.address {
+		overflow-wrap: anywhere;
+	}
+	.facts button {
+		justify-self: start;
 	}
 </style>

@@ -98,6 +98,7 @@ pub async fn overview(State(state): State<AppState>, _admin: Admin) -> Result<Js
     Ok(Json(json!({
         "pubkey": ctx.keys.public_key().to_hex(),
         "npub": ctx.keys.public_key().to_bech32().unwrap_or_default(),
+        "nprofile": ctx.nprofile(),
         "public_url": ctx.public_url.as_str(),
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": now.as_secs().saturating_sub(ctx.started_at.as_secs()),

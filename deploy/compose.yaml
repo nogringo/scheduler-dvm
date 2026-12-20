@@ -9,6 +9,8 @@ services:
       # Comma separated npubs allowed to sign in to /admin.
       SCHEDULER_DVM_ADMINS: ""
       SCHEDULER_DVM_TRUST_PROXY_HEADERS: "true"
+      # For a DVM of your own, not announced on public relays. Set it before the first start.
+      # SCHEDULER_DVM_UNLISTED: "true"
     volumes:
       - data:/data
       - keys:/keys

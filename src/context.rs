@@ -47,6 +47,17 @@ pub struct Context {
     pub health: Arc<Health>,
 }
 
+impl Context {
+    pub fn nprofile(&self) -> String {
+        nprofile(self.keys.public_key(), self.public_url.clone())
+    }
+}
+
+/// The DVM's address with its own relay, so a client finds it even when it is announced nowhere.
+pub fn nprofile(dvm: PublicKey, public_url: RelayUrl) -> String {
+    Nip19Profile::new(dvm, [public_url]).to_bech32().unwrap_or_default()
+}
+
 /// Settings that only take effect after a restart.
 const RESTART_REQUIRED: [&str; 1] = ["publish_concurrency"];
 

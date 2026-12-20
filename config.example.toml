@@ -1,7 +1,7 @@
 # Copy to config.toml. Environment variables override these values:
 # SCHEDULER_DVM_LISTEN, SCHEDULER_DVM_PUBLIC_URL, SCHEDULER_DVM_DATA_DIR, SCHEDULER_DVM_SECRET_KEY,
 # SCHEDULER_DVM_ADMINS (comma separated), SCHEDULER_DVM_TRUST_PROXY_HEADERS, SCHEDULER_DVM_METRICS_TOKEN,
-# SCHEDULER_DVM_PUBLISH_PROXY.
+# SCHEDULER_DVM_PUBLISH_PROXY, SCHEDULER_DVM_UNLISTED.
 
 listen = "127.0.0.1:7777"
 # The URL clients connect to. NIP-42 AUTH events must name it, and NIP-98 requests its https form.
@@ -20,3 +20,7 @@ trust_proxy_headers = false
 # Scheduled events go out through this SOCKS5 proxy, so target relays do not see the DVM's address.
 # With Tor, each connection gets its own circuit. Without the proxy, nothing is published.
 # publish_proxy = "socks5://127.0.0.1:9050"
+
+# For a DVM of your own: it starts without public relays, so it is not announced and only its address
+# (an nprofile, shown at startup) leads to it. Relay lists saved from the admin win over this.
+# unlisted = true

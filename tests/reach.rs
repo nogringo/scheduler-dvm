@@ -9,7 +9,7 @@ use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
 use scheduler_dvm::announce::HANDLER_ID;
 use scheduler_dvm::clock::OffsetClock;
 use scheduler_dvm::settings::Settings;
-use scheduler_dvm::store::JobState;
+use scheduler_dvm::store::{JobState, Store};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -91,6 +91,21 @@ async fn announces_its_profile_relays_and_handler() {
     assert_eq!(tag(handler, "d")[0][1], HANDLER_ID);
     assert_eq!(tag(handler, "k")[0][1], "5905");
     assert_eq!(tag(handler, "t")[0][1], "scheduler");
+}
+
+#[tokio::test]
+async fn an_unlisted_dvm_starts_without_public_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.sqlite")).await.unwrap();
+
+    assert_eq!(store.settings(&Settings::initial(false)).await.unwrap(), Settings::default());
+    let unlisted = store.settings(&Settings::initial(true)).await.unwrap();
+    assert!(unlisted.announce_relays.is_empty() && unlisted.intake_relays.is_empty());
+
+    // What the admin saves wins.
+    let announce_relays = vec!["wss://relay.example.com".to_string()];
+    store.save_settings(&Settings { announce_relays: announce_relays.clone(), ..unlisted }).await.unwrap();
+    assert_eq!(store.settings(&Settings::initial(true)).await.unwrap().announce_relays, announce_relays);
 }
 
 #[tokio::test]

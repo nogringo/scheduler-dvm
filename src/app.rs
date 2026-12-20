@@ -26,7 +26,7 @@ use crate::publisher::{Pool, Publisher, published_message};
 use crate::purge::Purger;
 use crate::relay::{self, NotifyingDb, SchedulerQueryPolicy, SchedulerWritePolicy, Sources};
 use crate::scheduler::Scheduler;
-use crate::settings::SharedSettings;
+use crate::settings::{Settings, SharedSettings};
 use crate::store::{InsertOutcome, JobState, Store};
 
 pub struct Dvm {
@@ -72,7 +72,11 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
             .context("cannot open the event store")?,
     );
     let store = Store::open(&config.data_dir.join("state.sqlite")).await?;
-    let settings = SharedSettings::new(store.settings().await?);
+    let settings = store.settings(&Settings::initial(config.unlisted)).await?;
+    if config.unlisted && !(settings.announce_relays.is_empty() && settings.intake_relays.is_empty()) {
+        tracing::warn!("unlisted is set, but the settings saved from the admin name public relays");
+    }
+    let settings = SharedSettings::new(settings);
     let bans = Bans::load(&store).await?;
     let (feedback, feedback_rx) = Feedback::channel();
     let wake = Arc::new(Notify::new());
@@ -217,6 +221,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
     }));
 
     tracing::info!("scheduler DVM {npub} listening on {addr}");
+    tracing::info!("address for clients: {}", ctx.nprofile());
     Ok(Dvm { keys, addr, store, ctx, purger, tasks })
 }
 

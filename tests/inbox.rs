@@ -26,6 +26,8 @@ async fn serves_nip11_landing_page_and_health() {
 
     let landing = http.get(&t.http).send().await.unwrap().text().await.unwrap();
     assert!(landing.contains(&t.pubkey().to_bech32().unwrap()));
+    let nprofile = Nip19Profile::new(t.pubkey(), [RelayUrl::parse(PUBLIC_URL).unwrap()]).to_bech32().unwrap();
+    assert!(landing.contains(&nprofile));
 
     let health = http.get(format!("{}/healthz", t.http)).send().await.unwrap();
     assert_eq!(health.status(), 200);

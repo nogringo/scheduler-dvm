@@ -9,5 +9,8 @@ secret_key_file = "/run/credentials/scheduler-dvm.service/secret.key"
 admins = []
 trust_proxy_headers = true
 
+# Uncomment before the first start for a DVM of your own, not announced on public relays.
+# unlisted = true
+
 # Uncomment to serve /metrics to a Prometheus that sends this bearer token.
 # metrics_token = "at least 16 random characters"

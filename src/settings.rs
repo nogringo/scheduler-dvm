@@ -91,6 +91,17 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// What applies until the admin saves settings.
+    pub fn initial(unlisted: bool) -> Self {
+        let settings = Self::default();
+        if !unlisted {
+            return settings;
+        }
+        Self { intake_relays: vec![], announce_relays: vec![], ..settings }
+    }
+}
+
 fn default_relays() -> Vec<String> {
     vec!["wss://relay.primal.net".into(), "wss://relay.ditto.pub".into()]
 }

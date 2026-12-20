@@ -62,6 +62,18 @@ cp config.example.toml config.toml   # set public_url, add admins = ["npub1..."]
 
 Out of the box, the DVM listens to and announces itself on `wss://relay.primal.net` and `wss://relay.ditto.pub`. Both lists can be changed from the admin.
 
+### A DVM for yourself
+
+With a DVM of your own, nobody else learns what you schedule, for whom and when. It also makes a good second scheduler, on another host, for clients that use several. It needs a small server that stays on and a domain.
+
+1. **Keep it off the public relays.** Set `SCHEDULER_DVM_UNLISTED=true` (or `unlisted = true` in the config file) before the first start: an announcement that went out stays on the relays. On a DVM that already runs, empty both relay lists in the admin's settings.
+2. **Install it** as above, with your npub as admin.
+3. **Give its address to your client.** It is an `nprofile`, which holds the DVM's key and its relay. The Board of the admin has it, with a button to copy it, and the DVM prints it when it starts. The npub alone is not enough: no public relay says where an unlisted DVM is.
+
+Unlisted does not mean closed. Anyone who learns the address can use the DVM, within its limits. It cannot accept your key alone, since some clients sign each request with a key made for it.
+
+Target relays see where events come from. On a shared DVM, yours are mixed with those of others. On your own, all that comes from its address is yours, which says more than you may want when you schedule gift wraps. [Publish through Tor](deploy/README.md#publishing-through-tor) to hide that address.
+
 ## Configuration
 
 Static settings live in a TOML file ([config.example.toml](config.example.toml)), and `SCHEDULER_DVM_*` environment variables override them, so the Docker image runs without a config file. Limits, relays, retention and the DVM's profile are runtime settings, edited from the admin and applied without a restart. The defaults are listed in [docs/architecture.md](docs/architecture.md#8-abuse-limits).

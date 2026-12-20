@@ -37,6 +37,8 @@ export interface IntakeRelay {
 export interface Overview {
 	pubkey: string;
 	npub: string;
+	/** The address to give a client: the npub and the DVM's own relay. */
+	nprofile: string;
 	public_url: string;
 	version: string;
 	uptime_secs: number;

@@ -280,6 +280,7 @@ pub fn test_config(dir: &Path, listen: SocketAddr) -> Config {
         trust_proxy_headers: false,
         metrics_token: None,
         publish_proxy: None,
+        unlisted: false,
         admin: AdminConfig::default(),
     }
 }

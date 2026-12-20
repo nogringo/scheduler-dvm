@@ -126,6 +126,9 @@ async fn lists_jobs_and_deliveries_without_their_content() {
     assert_eq!(detail["deliveries"][0]["outcome"], "accepted");
 
     let (_, overview) = api.get("/api/admin/overview").await;
+    let nprofile = Nip19Profile::from_bech32(overview["nprofile"].as_str().unwrap()).unwrap();
+    assert_eq!(nprofile.public_key, t.pubkey());
+    assert_eq!(nprofile.relays, [RelayUrl::parse(PUBLIC_URL).unwrap()]);
     assert_eq!(overview["jobs"]["published"], 1);
     assert_eq!(overview["lateness_ms"]["count"], 1);
     assert!(overview["lateness_ms"]["p50"].as_i64().unwrap() < 1000);
