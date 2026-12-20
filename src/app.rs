@@ -2,19 +2,22 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use axum::Router;
 use nostr::prelude::*;
 use nostr_database::{DatabaseEventStatus, NostrDatabase};
-use nostr_lmdb::NostrLmdb;
+use nostr_sdk::local_relay::LocalRelay;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::admin::nip98::ReplayGuard;
 use crate::announce::{self, Announcer};
+use crate::backup;
 use crate::clock::SharedClock;
 use crate::config::Config;
 use crate::context::{self, Context};
 use crate::feedback::{self, Feedback, Status};
 use crate::health::Health;
+use crate::host::Host;
 use crate::http::{self, AppState};
 use crate::intake::{Intake, IntakeSupervisor};
 use crate::jobs;
@@ -29,19 +32,54 @@ use crate::scheduler::Scheduler;
 use crate::settings::{Settings, SharedSettings};
 use crate::store::{InsertOutcome, JobState, Store};
 
+/// The DVM without a port, to run alone or inside another program.
 pub struct Dvm {
     pub keys: Keys,
-    pub addr: SocketAddr,
     pub store: Store,
+    relay: LocalRelay,
     ctx: Arc<Context>,
     purger: Arc<Purger>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Dvm {
+    /// Opens the stores and starts the jobs that wait, without listening anywhere.
+    pub async fn open(config: &Config, keys: Keys, clock: SharedClock, host: Host) -> anyhow::Result<Self> {
+        open(config, keys, clock, host).await
+    }
+
     /// Runs the retention purge now instead of waiting for the hourly round.
     pub async fn purge_now(&self) -> anyhow::Result<usize> {
         self.purger.purge().await
+    }
+
+    /// The relay alone, to serve at `public_url`, whose path is the one to nest it under.
+    /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`.
+    pub fn router(&self) -> Router {
+        http::relay_router(self.state())
+    }
+
+    /// What a client needs to find the DVM: its key and its relay.
+    pub fn address(&self) -> String {
+        self.ctx.nprofile()
+    }
+
+    /// What the admin of the DVM acts on, for one that the program around has.
+    pub fn context(&self) -> &Context {
+        &self.ctx
+    }
+
+    pub async fn is_healthy(&self) -> bool {
+        self.ctx.checks().await.iter().all(|(_, result)| result.is_ok())
+    }
+
+    /// In the text format of Prometheus.
+    pub async fn metrics(&self) -> anyhow::Result<String> {
+        Ok(self.ctx.metrics.render(&self.store.state_counts().await?))
+    }
+
+    fn state(&self) -> AppState {
+        AppState { relay: self.relay.clone(), ctx: self.ctx.clone() }
     }
 
     pub async fn shutdown(mut self) {
@@ -54,6 +92,7 @@ impl Dvm {
             task.abort();
         }
         self.ctx.intake.shutdown();
+        self.relay.shutdown();
     }
 }
 
@@ -63,28 +102,51 @@ impl Drop for Dvm {
     }
 }
 
-pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::Result<Dvm> {
+/// Runs the DVM alone, on the port of its configuration.
+pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::Result<(Dvm, SocketAddr)> {
+    let mut dvm = Dvm::open(config, keys, clock, Host::default()).await?;
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", config.listen))?;
+    let addr = listener.local_addr()?;
+    let app = http::router(dvm.state()).into_make_service_with_connect_info::<SocketAddr>();
+    dvm.tasks.push(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("http server stopped: {e}");
+        }
+    }));
+    tracing::info!("scheduler DVM {} listening on {addr}", dvm.keys.public_key().to_bech32()?);
+    tracing::info!("address for clients: {}", dvm.address());
+    Ok((dvm, addr))
+}
+
+async fn open(config: &Config, keys: Keys, clock: SharedClock, host: Host) -> anyhow::Result<Dvm> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("cannot create {}", config.data_dir.display()))?;
-    let events: Arc<dyn NostrDatabase> = Arc::new(
-        NostrLmdb::open(config.data_dir.join("lmdb"))
-            .await
-            .context("cannot open the event store")?,
-    );
-    let store = Store::open(&config.data_dir.join("state.sqlite")).await?;
-    let settings = store.settings(&Settings::initial(config.unlisted)).await?;
-    if config.unlisted && !(settings.announce_relays.is_empty() && settings.intake_relays.is_empty()) {
-        tracing::warn!("unlisted is set, but the settings saved from the admin name public relays");
-    }
+    let events = backup::open_events(&config.data_dir).await?;
+    let store = backup::open_state(&config.data_dir).await?;
+    let settings = match host.settings {
+        Some(settings) => {
+            context::validate(&settings).map_err(anyhow::Error::msg)?;
+            settings
+        }
+        None => {
+            let settings = store.settings(&Settings::initial(config.unlisted)).await?;
+            if config.unlisted && !(settings.announce_relays.is_empty() && settings.intake_relays.is_empty()) {
+                tracing::warn!("unlisted is set, but the settings saved from the admin name public relays");
+            }
+            settings
+        }
+    };
     let settings = SharedSettings::new(settings);
     let bans = Bans::load(&store).await?;
     let (feedback, feedback_rx) = Feedback::channel();
     let wake = Arc::new(Notify::new());
     let metrics = Arc::new(Metrics::default());
     let health = Arc::new(Health::default());
-    let pool = Arc::new(Pool::new(settings.clone(), None));
+    let pool = Arc::new(Pool::new(settings.clone(), None, None));
     // Apart from the DVM's own events, so a relay never sees both on one connection.
-    let publish_pool = Arc::new(Pool::new(settings.clone(), config.publish_proxy()?));
+    let publish_pool = Arc::new(Pool::new(settings.clone(), config.publish_proxy()?, host.relay));
     let publisher =
         Publisher::new(publish_pool, store.clone(), feedback.clone(), clock.clone(), settings.clone(), metrics.clone());
     let sources = Sources::default();
@@ -107,6 +169,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         errors: Arc::new(ErrorFeedbackLimiter::default()),
         metrics: metrics.clone(),
         health: health.clone(),
+        admit: host.admit,
     };
     let relay = relay::build(
         NotifyingDb {
@@ -207,22 +270,7 @@ pub async fn start(config: &Config, keys: Keys, clock: SharedClock) -> anyhow::R
         metrics,
         health,
     });
-    let npub = keys.public_key().to_bech32()?;
-    let state = AppState { relay, ctx: ctx.clone() };
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", config.listen))?;
-    let addr = listener.local_addr()?;
-    let app = http::router(state).into_make_service_with_connect_info::<SocketAddr>();
-    tasks.push(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            tracing::error!("http server stopped: {e}");
-        }
-    }));
-
-    tracing::info!("scheduler DVM {npub} listening on {addr}");
-    tracing::info!("address for clients: {}", ctx.nprofile());
-    Ok(Dvm { keys, addr, store, ctx, purger, tasks })
+    Ok(Dvm { keys, store, relay, ctx, purger, tasks })
 }
 
 /// The event store is the source of truth for "this job exists". Brings the state store

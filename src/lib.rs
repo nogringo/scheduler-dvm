@@ -1,11 +1,13 @@
 pub mod admin;
 pub mod announce;
 mod app;
+pub mod backup;
 pub mod clock;
 pub mod config;
 pub mod context;
 pub mod feedback;
 pub mod health;
+pub mod host;
 pub mod http;
 pub mod intake;
 pub mod jobs;
@@ -22,3 +24,4 @@ pub mod settings;
 pub mod store;
 
 pub use app::{Dvm, start};
+pub use host::{Host, HostRelay};

@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use hyper_util::rt::TokioIo;
-use nostr::prelude::{EventId, PublicKey, ToBech32};
+use nostr::prelude::{PublicKey, ToBech32};
 use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::admin;
 use crate::context::Context;
-use crate::health::{SCHEDULER_STALL, SKEW_WARNING_SECS};
+use crate::health::SKEW_WARNING_SECS;
 use crate::relay::{MAX_EVENT_SIZE, MAX_MESSAGE_SIZE};
 use crate::settings::Profile;
 
@@ -39,6 +39,14 @@ pub fn router(state: AppState) -> Router {
         .route("/admin", get(admin::admin_index))
         .route("/admin/", get(admin::admin_index))
         .route("/admin/{*path}", get(admin::admin_asset))
+        .with_state(state)
+}
+
+/// Without the admin nor what is for the operator, which the program around has of its own.
+pub fn relay_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(root).options(preflight))
+        .route(PICTURE_PATH, get(picture))
         .with_state(state)
 }
 
@@ -122,10 +130,10 @@ async fn root(
             match upgrade.await {
                 Ok(upgraded) => {
                     if let Err(e) = relay.take_connection(TokioIo::new(upgraded), client).await {
-                        tracing::debug!("relay connection from {client} ended: {e}");
+                        tracing::debug!("relay connection ended: {e}");
                     }
                 }
-                Err(e) => tracing::debug!("websocket upgrade from {client} failed: {e}"),
+                Err(e) => tracing::debug!("websocket upgrade failed: {e}"),
             }
         });
         return Response::builder()
@@ -174,12 +182,7 @@ async fn rpc(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
 
 async fn healthz(State(state): State<AppState>) -> Response {
     let ctx = &state.ctx;
-    let state_store = sqlx::query("SELECT 1").execute(ctx.store.pool()).await.map(|_| ()).map_err(|e| e.to_string());
-    let event_store = ctx.events.check_id(&EventId::from_byte_array([0; 32])).await.map(|_| ()).map_err(|e| e.to_string());
-    let since = ctx.health.since_heartbeat();
-    let scheduler = if since > SCHEDULER_STALL { Err(format!("no heartbeat for {} s", since.as_secs())) } else { Ok(()) };
-
-    let checks = [("state_store", state_store), ("event_store", event_store), ("scheduler", scheduler)];
+    let checks = ctx.checks().await;
     let healthy = checks.iter().all(|(_, result)| result.is_ok());
     let mut body = json!({ "status": if healthy { "ok" } else { "fail" }, "checks": {} });
     for (name, result) in checks {

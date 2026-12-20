@@ -10,6 +10,7 @@ use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
 use crate::clock::SharedClock;
 use crate::feedback::{Feedback, Status};
 use crate::health::Health;
+use crate::host::Admit;
 use crate::jobs::{self, Rejection};
 use crate::limits::{ErrorFeedbackLimiter, RateLimiter};
 use crate::metrics::Metrics;
@@ -32,6 +33,7 @@ pub struct SchedulerWritePolicy {
     pub errors: Arc<ErrorFeedbackLimiter>,
     pub metrics: Arc<Metrics>,
     pub health: Arc<Health>,
+    pub admit: Option<Arc<Admit>>,
 }
 
 impl std::fmt::Debug for SchedulerWritePolicy {
@@ -136,7 +138,12 @@ impl WritePolicy for SchedulerWritePolicy {
             if self.bans.ip(&addr.ip()) {
                 return WritePolicyResult::reject(MachineReadablePrefix::Blocked, "banned from this DVM");
             }
-            match self.check(event, None).await {
+            let admitted = self.admit.as_ref().map_or(Ok(()), |admit| admit(event, addr.ip()));
+            let result = match admitted {
+                Ok(()) => self.check(event, None).await,
+                refused => refused,
+            };
+            match result {
                 Ok(()) => WritePolicyResult::Accept,
                 Err(rejection) => WritePolicyResult::reject(rejection.prefix, rejection.message),
             }

@@ -12,7 +12,7 @@ use crate::announce::parse_relays;
 use crate::clock::SharedClock;
 use crate::config::AdminConfig;
 use crate::feedback::Feedback;
-use crate::health::Health;
+use crate::health::{Health, SCHEDULER_STALL};
 use crate::intake::IntakeSupervisor;
 use crate::jobs::{self, Job};
 use crate::lifecycle::{self, CancelOrigin};
@@ -26,7 +26,7 @@ use crate::store::{JobQuery, JobState, Store};
 pub struct Context {
     pub keys: Keys,
     pub public_url: RelayUrl,
-    /// `https://host` for a `wss://host` public url: what NIP-98 `u` tags must start with.
+    /// `https://host/path` for a `wss://host/path` public url: what NIP-98 `u` tags must start with.
     pub http_base: String,
     pub admins: Vec<PublicKey>,
     pub admin: AdminConfig,
@@ -51,6 +51,16 @@ impl Context {
     pub fn nprofile(&self) -> String {
         nprofile(self.keys.public_key(), self.public_url.clone())
     }
+
+    /// What has to work for jobs to go out, with the error of what does not.
+    pub async fn checks(&self) -> [(&'static str, Result<(), String>); 3] {
+        let state_store = sqlx::query("SELECT 1").execute(self.store.pool()).await.map(|_| ()).map_err(|e| e.to_string());
+        let event_store =
+            self.events.check_id(&EventId::from_byte_array([0; 32])).await.map(|_| ()).map_err(|e| e.to_string());
+        let since = self.health.since_heartbeat();
+        let scheduler = if since > SCHEDULER_STALL { Err(format!("no heartbeat for {} s", since.as_secs())) } else { Ok(()) };
+        [("state_store", state_store), ("event_store", event_store), ("scheduler", scheduler)]
+    }
 }
 
 /// The DVM's address with its own relay, so a client finds it even when it is announced nowhere.
@@ -69,7 +79,7 @@ pub fn http_base(public_url: &str) -> anyhow::Result<String> {
         other => anyhow::bail!("unsupported public_url scheme: {other:?}"),
     };
     let authority = uri.authority().ok_or_else(|| anyhow::anyhow!("public_url has no host"))?;
-    Ok(format!("{scheme}://{authority}"))
+    Ok(format!("{scheme}://{authority}{}", uri.path().trim_end_matches('/')))
 }
 
 pub fn validate(settings: &Settings) -> Result<(), String> {

@@ -331,9 +331,9 @@ impl TestDvm {
         seed_settings(dir.path(), &settings).await;
         let mut config = test_config(dir.path(), "127.0.0.1:0".parse().unwrap());
         tweak(&mut config);
-        let dvm = scheduler_dvm::start(&config, keys, clock).await.unwrap();
-        let url = format!("ws://{}", dvm.addr);
-        let http = format!("http://{}", dvm.addr);
+        let (dvm, addr) = scheduler_dvm::start(&config, keys, clock).await.unwrap();
+        let url = format!("ws://{addr}");
+        let http = format!("http://{addr}");
         Self { dvm, dir, url, http }
     }
 

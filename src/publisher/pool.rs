@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::{Outcome, Proxy};
+use crate::host::HostRelay;
 use crate::net;
 use crate::settings::SharedSettings;
 
@@ -30,11 +31,17 @@ pub struct Pool {
     actors: Mutex<HashMap<RelayUrl, mpsc::Sender<Command>>>,
     settings: SharedSettings,
     proxy: Option<Proxy>,
+    /// Never goes through the pool.
+    inside: Option<HostRelay>,
 }
 
 impl Pool {
-    pub fn new(settings: SharedSettings, proxy: Option<Proxy>) -> Self {
-        Self { actors: Mutex::new(HashMap::new()), settings, proxy }
+    pub fn new(settings: SharedSettings, proxy: Option<Proxy>, inside: Option<HostRelay>) -> Self {
+        Self { actors: Mutex::new(HashMap::new()), settings, proxy, inside }
+    }
+
+    fn inside(&self, url: &RelayUrl) -> Option<&HostRelay> {
+        self.inside.as_ref().filter(|relay| relay.is_at(url))
     }
 
     fn actor(&self, url: &RelayUrl) -> mpsc::Sender<Command> {
@@ -49,11 +56,17 @@ impl Pool {
     }
 
     pub fn prewarm(&self, url: &RelayUrl) {
+        if self.inside(url).is_some() {
+            return;
+        }
         let _ = self.actor(url).try_send(Command::Warm);
     }
 
     pub async fn publish(&self, url: &RelayUrl, event: &Event) -> Outcome {
         let limit = Duration::from_millis(self.settings.get().attempt_timeout_ms);
+        if let Some(relay) = self.inside(url) {
+            return timeout(limit, relay.publish(event.clone())).await.unwrap_or(Outcome::Timeout);
+        }
         // An actor can exit for idleness right as a command reaches it: retry once on a fresh one.
         for _ in 0..2 {
             let (reply, answer) = oneshot::channel();

@@ -57,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(config: Config) -> anyhow::Result<()> {
     let keys = config.secret_key()?;
-    let dvm = scheduler_dvm::start(&config, keys, Arc::new(SystemClock)).await?;
+    let (dvm, _) = scheduler_dvm::start(&config, keys, Arc::new(SystemClock)).await?;
     shutdown_signal().await;
     tracing::info!("shutting down");
     dvm.shutdown().await;

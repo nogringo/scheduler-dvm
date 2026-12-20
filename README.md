@@ -74,6 +74,10 @@ Unlisted does not mean closed. Anyone who learns the address can use the DVM, wi
 
 Target relays see where events come from. On a shared DVM, yours are mixed with those of others. On your own, all that comes from its address is yours, which says more than you may want when you schedule gift wraps. [Publish through Tor](deploy/README.md#publishing-through-tor) to hide that address.
 
+## Inside another program
+
+The DVM is a library too. `Dvm::open` starts it without a port, `Dvm::router` is its relay to nest under the path of `public_url`, without the admin, and a `Host` gives it fixed settings, a say on each event that comes in, and a relay of the same program that it reaches without the network. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.
+
 ## Configuration
 
 Static settings live in a TOML file ([config.example.toml](config.example.toml)), and `SCHEDULER_DVM_*` environment variables override them, so the Docker image runs without a config file. Limits, relays, retention and the DVM's profile are runtime settings, edited from the admin and applied without a restart. The defaults are listed in [docs/architecture.md](docs/architecture.md#8-abuse-limits).
