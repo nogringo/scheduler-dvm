@@ -161,7 +161,7 @@ impl Context {
         if old.intake_relays != new.intake_relays {
             self.intake.sync(&parse_relays(&new.intake_relays));
         }
-        if old.profile != new.profile || old.intake_relays != new.intake_relays || old.announce_relays != new.announce_relays {
+        if old.profile != new.profile || old.announce_relays != new.announce_relays {
             self.announce.notify_one();
         }
         self.audit(admin, "settings", None, Some(&changed.join(", "))).await;

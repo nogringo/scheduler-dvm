@@ -83,9 +83,8 @@ async fn announces_its_profile_relays_and_handler() {
     assert!(picture.bytes().await.unwrap().starts_with(b"\x89PNG"));
 
     let relays = tag(find(10002), "r");
-    assert_eq!(relays.len(), 2);
+    assert_eq!(relays.len(), 1, "the intake relays stay out: {relays:?}");
     assert!(same_relay(&relays[0][1], "wss://dvm.example.com") && relays[0].len() == 2, "{relays:?}");
-    assert!(same_relay(&relays[1][1], &public_url) && relays[1][2] == "read", "{relays:?}");
 
     let handler = find(31990);
     assert_eq!(tag(handler, "d")[0][1], HANDLER_ID);

@@ -19,7 +19,7 @@ It implements the [Scheduler DVM spec](https://openspecs.uid.ovh/spec/npub1kg4sd
 
 ## Using it from a client
 
-1. **Find the DVM.** Its kind 31990 has `k` = `5905`. Its kind 10002 lists its own relay first: send your requests there.
+1. **Find the DVM.** Its kind 31990 has `k` = `5905`. Its kind 10002 names its own relay: send your requests there.
 2. **Schedule.** Encrypt this payload with NIP-44 to the DVM's pubkey, and publish it as the content of a kind 5905 tagged `["p", <dvm pubkey>]` and `["encrypted"]`:
 
    ```json

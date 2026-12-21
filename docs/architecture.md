@@ -224,7 +224,7 @@ Feedback is queued in memory, so a crash can lose the 7000 of the last state cha
 At boot, and whenever the operator changes them, the DVM publishes to its own relay and to the configured announcement relays:
 
 - kind 0: profile (name, about, picture), with `"bot": true`. Without a configured picture, it points to the DVM's own `/picture.png`, which NIP-11 `icon` and the landing page use too;
-- kind 10002: its own relay first and unmarked (read and write: the DVM also publishes its 7000s there), then the intake relays marked `read`. Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place;
+- kind 10002: its own relay only, unmarked (read and write: the DVM also publishes its 7000s there). Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place. The intake relays are left out on purpose: listed as `read`, they would get a copy of every request;
 - kind 31990 (NIP-89): `d` = `scheduler-dvm`, `k` = 5905, `t` = scheduler, and the profile as content.
 
 They are stored in the inbox relay and sent to the announcement relays at boot, then every `announce_interval_secs` (24 hours).
@@ -315,7 +315,7 @@ Reconciliation runs before the scheduler starts. A single instance runs per DVM 
 
 ## 7. Privacy
 
-- **Requests stay off public relays.** Clients that use the DVM's 10002 send their 5905s only to its relay. Public relays see neither the request nor the link between the requester and the DVM.
+- **Requests stay off public relays.** The DVM's 10002 names its own relay only, so it sends no client to a public one, even when the DVM listens there. Public relays see neither the request nor the link between the requester and the DVM, unless the client sends its requests to other relays too, such as the requester's own.
 - **Content is encrypted at rest.** It stays inside the 5905, encrypted to the DVM key. SQLite, the logs and the admin show metadata only. The key lives in a separate file, so a copy of the data directory alone does not reveal what is scheduled.
 - **Read restrictions on the inbox relay**, enforced by the query policy:
   - kind 5905 and kind 5 only to their author, authenticated with NIP-42. Without authentication the answer is `auth-required:`. A filter that names another author is refused with `restricted:`, and one without `authors` is narrowed to the reader;
