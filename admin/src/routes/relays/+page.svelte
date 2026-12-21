@@ -54,7 +54,7 @@
 
 		<section>
 			<h2>Listened to</h2>
-			<p class="muted">Public relays where the DVM also picks up requests, in addition to its own relay.</p>
+			<p class="muted">The other relays of its kind 10002, where the DVM picks up requests too.</p>
 			{#if data.intake.length === 0}
 				<p class="muted">None. Add some in Settings.</p>
 			{:else}

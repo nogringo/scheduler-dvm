@@ -11,7 +11,7 @@ A scheduler DVM accepts a signed Nostr event and publishes it at a requested tim
 | Decision | Why |
 |---|---|
 | The DVM runs its own relay, which is its inbox and its event store | A real `OK` (the job is on disk), no missed requests or cancellations, request metadata stays off public relays |
-| Public relays are listened to as a fallback inbox | Generic NIP-90 clients that ignore the DVM's relay list still work |
+| One list, empty by default, for the other relays the DVM listens to and names in its kind 10002 | In NIP-65, a `read` relay is one that is listened to. Such a relay takes requests while the DVM is down, but it sees who sends them, so the operator has to choose it |
 | Anyone can schedule any signed event | The spec says so. The DVM never compares `signed_event.pubkey` with the requester |
 | Rust for the service, built on rust-nostr's `LocalRelay` | Ready-made embeddable relay, strong typing for the job state machine, one small binary |
 | SvelteKit admin (static adapter), embedded in the binary | The admin is a web UI. Small bundle to embed, little boilerplate for a handful of screens. One binary to deploy |
@@ -81,7 +81,7 @@ The DVM's own events (7000 feedback, kind 0, 10002, 31990) are inserted with `ad
 
 ### 4.3 Public relay intake
 
-One task per configured intake relay subscribes with `{"kinds":[5905,5],"#p":[<dvm>],"since":...}`. It is written by hand on tokio-tungstenite: the nostr-sdk client stores what it receives straight into its database, which would skip validation and lose the source relay.
+The intake relays are the NIP-65 relays of the DVM besides its own. There are none by default. One task per intake relay subscribes with `{"kinds":[5905,5],"#p":[<dvm>],"since":...}`. It is written by hand on tokio-tungstenite: the nostr-sdk client stores what it receives straight into its database, which would skip validation and lose the source relay.
 
 - **Cursor.** Each relay has a cursor in SQLite, set to the current time at the first EOSE and every minute while connected. A new session subscribes from the cursor minus `intake_margin_secs` (10 minutes), or from now minus that margin the first time.
 - **Negentropy (NIP-77).** Right after the first EOSE, then every `negentropy_interval_secs` (15 minutes), the task reconciles the last `intake_lookback_secs` (7 days) with the relay and fetches what the event store lacks. This catches what the live subscription cannot see, such as a request dated before its `since` or one missed during a websocket drop. Requests the DVM deleted (cancelled) or refused are not fetched again. A relay without NIP-77 answers `NEG-ERR` and only the subscription is used.
@@ -224,7 +224,7 @@ Feedback is queued in memory, so a crash can lose the 7000 of the last state cha
 At boot, and whenever the operator changes them, the DVM publishes to its own relay and to the configured announcement relays:
 
 - kind 0: profile (name, about, picture), with `"bot": true`. Without a configured picture, it points to the DVM's own `/picture.png`, which NIP-11 `icon` and the landing page use too;
-- kind 10002: its own relay only, unmarked (read and write: the DVM also publishes its 7000s there). Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place. The intake relays are left out on purpose: listed as `read`, they would get a copy of every request;
+- kind 10002: its own relay first and unmarked (read and write: the DVM also publishes its 7000s there), then the intake relays marked `read`. Clients that follow the outbox model (NIP-65: send to the read relays of each tagged user) then send their 5905s to the right place;
 - kind 31990 (NIP-89): `d` = `scheduler-dvm`, `k` = 5905, `t` = scheduler, and the profile as content.
 
 They are stored in the inbox relay and sent to the announcement relays at boot, then every `announce_interval_secs` (24 hours).
@@ -315,7 +315,7 @@ Reconciliation runs before the scheduler starts. A single instance runs per DVM 
 
 ## 7. Privacy
 
-- **Requests stay off public relays.** The DVM's 10002 names its own relay only, so it sends no client to a public one, even when the DVM listens there. Public relays see neither the request nor the link between the requester and the DVM, unless the client sends its requests to other relays too, such as the requester's own.
+- **Requests stay off public relays.** By default, the DVM's 10002 names its own relay only, so it sends no client to a public one. Public relays see neither the request nor the link between the requester and the DVM, unless the client sends its requests to other relays too, such as the requester's own. Each intake relay the operator adds gets a copy of the requests and sees that link, never the content.
 - **Content is encrypted at rest.** It stays inside the 5905, encrypted to the DVM key. SQLite, the logs and the admin show metadata only. The key lives in a separate file, so a copy of the data directory alone does not reveal what is scheduled.
 - **Read restrictions on the inbox relay**, enforced by the query policy:
   - kind 5905 and kind 5 only to their author, authenticated with NIP-42. Without authentication the answer is `auth-required:`. A filter that names another author is refused with `restricted:`, and one without `authors` is narrowed to the reader;
@@ -365,7 +365,7 @@ admins = ["npub1..."]
 trust_proxy_headers = true
 metrics_token = "..."   # optional, serves /metrics to this bearer token
 publish_proxy = "socks5://127.0.0.1:9050"   # optional, see section 4.7
-unlisted = false   # optional, starts with no intake relay and no announcement relay
+unlisted = false   # optional, starts with no announcement relay
 
 [admin]
 allow_content_reveal = true
@@ -377,7 +377,7 @@ Environment variables override `listen`, `public_url`, `data_dir`, `admins` (com
 Runtime settings live in SQLite and are edited from the admin:
 
 - limits;
-- intake relays and announcement relays (both default to `wss://relay.primal.net` and `wss://relay.ditto.pub`, or to none with `unlisted`), the intake margin and lookback, the negentropy and announcement intervals;
+- intake relays (none by default), announcement relays (`wss://relay.primal.net` and `wss://relay.ditto.pub` by default, none with `unlisted`), the intake margin and lookback, the negentropy and announcement intervals;
 - retention and `max_lateness`;
 - the profile.
 

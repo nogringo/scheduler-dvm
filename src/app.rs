@@ -231,7 +231,7 @@ async fn open(config: &Config, keys: Keys, clock: SharedClock, host: Host) -> an
         settings: settings.clone(),
         statuses: Default::default(),
     });
-    intake.sync(&announce::parse_relays(&settings.get().intake_relays));
+    intake.sync(&announce::intake_relays(&settings.get(), &public_url));
 
     let announce = Arc::new(Notify::new());
     tasks.push(tokio::spawn(

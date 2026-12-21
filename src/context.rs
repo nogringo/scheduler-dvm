@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 
 use crate::admin::ApiError;
 use crate::admin::nip98::ReplayGuard;
-use crate::announce::parse_relays;
+use crate::announce::intake_relays;
 use crate::clock::SharedClock;
 use crate::config::AdminConfig;
 use crate::feedback::Feedback;
@@ -159,9 +159,9 @@ impl Context {
         self.store.save_settings(&new).await?;
         self.settings.set(new.clone());
         if old.intake_relays != new.intake_relays {
-            self.intake.sync(&parse_relays(&new.intake_relays));
+            self.intake.sync(&intake_relays(&new, &self.public_url));
         }
-        if old.profile != new.profile || old.announce_relays != new.announce_relays {
+        if old.profile != new.profile || old.intake_relays != new.intake_relays || old.announce_relays != new.announce_relays {
             self.announce.notify_one();
         }
         self.audit(admin, "settings", None, Some(&changed.join(", "))).await;

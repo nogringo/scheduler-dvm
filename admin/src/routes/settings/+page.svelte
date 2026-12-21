@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { api, get, type Settings } from '#lib/api.ts';
+	import { api, get, type Overview, type Settings } from '#lib/api.ts';
 
 	type NumKey = Extract<{ [K in keyof Settings]: Settings[K] extends number ? K : never }[keyof Settings], string>;
 	interface Field {
@@ -20,7 +20,7 @@
 				{ key: 'past_grace_secs', label: 'Accepted delay for a time already passed', unit: 'seconds', factor: 1 },
 				{ key: 'max_target_relays', label: 'Target relays per job', unit: 'at most', factor: 1 },
 				{ key: 'max_pending_jobs', label: 'Pending jobs per requester', unit: 'at most', factor: 1, hint: '0 removes the limit.' },
-				{ key: 'requests_per_minute', label: 'Job requests per requester', unit: 'per minute', factor: 1, hint: 'Requests from public relays over the limit wait instead of being refused. 0 removes the limit.' }
+				{ key: 'requests_per_minute', label: 'Job requests per requester', unit: 'per minute', factor: 1, hint: 'Requests from other relays over the limit wait instead of being refused. 0 removes the limit.' }
 			]
 		},
 		{
@@ -37,7 +37,7 @@
 		},
 		{
 			title: 'Listening and announcing',
-			intro: 'How the DVM keeps up with the public relays it listens to, and how often it announces itself.',
+			intro: 'How the DVM keeps up with the other relays it listens to, and how often it announces itself.',
 			fields: [
 				{ key: 'intake_margin_secs', label: 'Overlap when resuming a subscription', unit: 'minutes', factor: 60 },
 				{ key: 'intake_lookback_secs', label: 'Reconcile with negentropy over', unit: 'days', factor: 86400 },
@@ -66,6 +66,7 @@
 	let name = $state('');
 	let about = $state('');
 	let picture = $state('');
+	let ownRelay = $state('');
 	let intake = $state('');
 	let announce = $state('');
 	let retries = $state('');
@@ -91,7 +92,13 @@
 	}
 
 	$effect(() => {
-		get<Settings>('/settings').then(fill, (e: Error) => (error = e.message));
+		Promise.all([get<Settings>('/settings'), get<Overview>('/overview')]).then(
+			([settings, overview]) => {
+				ownRelay = overview.public_url;
+				fill(settings);
+			},
+			(e: Error) => (error = e.message)
+		);
 	});
 
 	function collect(): Record<string, unknown> {
@@ -153,8 +160,10 @@
 			<fieldset>
 				<legend>Relays</legend>
 				<label>
-					Public relays to listen to
-					<span class="hint">One url per line. Clients that do not know the DVM's own relay send their requests there.</span>
+					Relays (NIP-65)
+					<span class="hint">Where clients send their requests: the DVM listens to these relays and names them in its kind 10002. Its own is always there:</span>
+					<code class="own">{ownRelay}</code>
+					<span class="hint">Add others only if you need them, one url per line. They see who uses the DVM and when.</span>
 					<textarea bind:value={intake} rows="3" spellcheck="false"></textarea>
 				</label>
 				<label>
@@ -246,6 +255,10 @@
 	.with-unit span {
 		font-weight: 400;
 		white-space: nowrap;
+	}
+	.own {
+		font-weight: 400;
+		overflow-wrap: anywhere;
 	}
 	.check {
 		display: flex;

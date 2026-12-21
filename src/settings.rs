@@ -25,7 +25,7 @@ pub struct Settings {
     pub idle_connection_secs: u64,
     /// How long finished jobs (published, failed, cancelled) are kept. 0 keeps them forever.
     pub retention_secs: u64,
-    /// Public relays listened to as a fallback inbox.
+    /// NIP-65 relays besides the DVM's own: listened to, and named in the kind 10002.
     pub intake_relays: Vec<String>,
     /// Where the kinds 0, 10002 and 31990 are published.
     pub announce_relays: Vec<String>,
@@ -80,8 +80,8 @@ impl Default for Settings {
             retry_delays_ms: vec![10_000, 60_000, 300_000, 1_800_000, 7_200_000],
             idle_connection_secs: 300,
             retention_secs: 30 * 24 * 3600,
-            intake_relays: default_relays(),
-            announce_relays: default_relays(),
+            intake_relays: vec![],
+            announce_relays: vec!["wss://relay.primal.net".into(), "wss://relay.ditto.pub".into()],
             intake_margin_secs: 600,
             intake_lookback_secs: 7 * 24 * 3600,
             negentropy_interval_secs: 900,
@@ -98,12 +98,8 @@ impl Settings {
         if !unlisted {
             return settings;
         }
-        Self { intake_relays: vec![], announce_relays: vec![], ..settings }
+        Self { announce_relays: vec![], ..settings }
     }
-}
-
-fn default_relays() -> Vec<String> {
-    vec!["wss://relay.primal.net".into(), "wss://relay.ditto.pub".into()]
 }
 
 #[derive(Clone, Default)]

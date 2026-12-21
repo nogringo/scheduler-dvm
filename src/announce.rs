@@ -15,7 +15,7 @@ use crate::settings::{Profile, Settings, SharedSettings};
 
 pub const HANDLER_ID: &str = "scheduler-dvm";
 
-/// Publishes the DVM's profile (0), inbox relay (10002) and NIP-89 handler (31990).
+/// Publishes the DVM's profile (0), inbox relays (10002) and NIP-89 handler (31990).
 pub struct Announcer {
     pub keys: Keys,
     pub public_url: RelayUrl,
@@ -24,7 +24,7 @@ pub struct Announcer {
     pub pool: Arc<Pool>,
     pub clock: SharedClock,
     pub settings: SharedSettings,
-    /// Notified when the profile or the announcement relays change.
+    /// Notified when the profile or the relay lists change.
     pub trigger: Arc<Notify>,
 }
 
@@ -83,7 +83,7 @@ impl Announcer {
     }
 }
 
-pub fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
+fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
     urls.iter()
         .filter_map(|url| match RelayUrl::parse(url) {
             Ok(url) => Some(url),
@@ -95,6 +95,13 @@ pub fn parse_relays(urls: &[String]) -> Vec<RelayUrl> {
         .collect()
 }
 
+/// The relays listened to and named in the kind 10002, besides the DVM's own.
+pub fn intake_relays(settings: &Settings, own: &RelayUrl) -> Vec<RelayUrl> {
+    let mut urls = parse_relays(&settings.intake_relays);
+    urls.retain(|url| url != own);
+    urls
+}
+
 fn metadata(profile: &Profile, http_base: &str) -> Value {
     json!({ "name": profile.name, "about": profile.about, "picture": profile.picture_url(http_base), "bot": true })
 }
@@ -104,11 +111,12 @@ pub fn build(keys: &Keys, public_url: &RelayUrl, settings: &Settings, now: Times
     let content = metadata(&settings.profile, &http_base).to_string();
     let profile = EventBuilder::new(Kind::Metadata, content.clone()).custom_created_at(now).finalize(keys)?;
 
-    // Without the intake relays: NIP-65 clients would send their requests there too.
-    let relays = EventBuilder::new(Kind::RelayList, "")
-        .tags([Tag::parse(["r", public_url.as_str()])?])
-        .custom_created_at(now)
-        .finalize(keys)?;
+    // The DVM's own relay first and unmarked (read and write), then the others it reads.
+    let mut relay_tags = vec![Tag::parse(["r", public_url.as_str()])?];
+    for url in intake_relays(settings, public_url) {
+        relay_tags.push(Tag::parse(["r", url.as_str(), "read"])?);
+    }
+    let relays = EventBuilder::new(Kind::RelayList, "").tags(relay_tags).custom_created_at(now).finalize(keys)?;
 
     let handler = EventBuilder::new(Kind::from(31990), content)
         .tags([

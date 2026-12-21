@@ -126,7 +126,7 @@
 			<section>
 				<h2>Listening on</h2>
 				{#if overview.intake.length === 0}
-					<p class="muted">Only the DVM's own relay. Add public relays in Settings.</p>
+					<p class="muted">Only the DVM's own relay. Add others in Settings.</p>
 				{:else}
 					<ul class="intake">
 						{#each overview.intake as relay (relay.relay)}

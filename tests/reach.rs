@@ -6,7 +6,7 @@ use std::time::Duration;
 use common::*;
 use nostr::prelude::*;
 use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
-use scheduler_dvm::announce::HANDLER_ID;
+use scheduler_dvm::announce::{self, HANDLER_ID};
 use scheduler_dvm::clock::OffsetClock;
 use scheduler_dvm::settings::Settings;
 use scheduler_dvm::store::{JobState, Store};
@@ -62,7 +62,11 @@ async fn nip11_describes_the_dvm_and_its_limits() {
 async fn announces_its_profile_relays_and_handler() {
     let target = TargetRelay::start(Reply::Accept).await;
     let (_public, public_url) = public_relay(false).await;
-    let settings = Settings { announce_relays: vec![target.url.clone()], ..listening_to(&public_url) };
+    let settings = Settings {
+        intake_relays: vec!["wss://dvm.example.com".into(), public_url.clone()],
+        announce_relays: vec![target.url.clone()],
+        ..test_settings()
+    };
     let t = TestDvm::start(settings).await;
 
     let announced = eventually(WAIT, || async { target.events().len() == 3 }).await;
@@ -83,13 +87,23 @@ async fn announces_its_profile_relays_and_handler() {
     assert!(picture.bytes().await.unwrap().starts_with(b"\x89PNG"));
 
     let relays = tag(find(10002), "r");
-    assert_eq!(relays.len(), 1, "the intake relays stay out: {relays:?}");
+    assert_eq!(relays.len(), 2, "the DVM's own relay is there once: {relays:?}");
     assert!(same_relay(&relays[0][1], "wss://dvm.example.com") && relays[0].len() == 2, "{relays:?}");
+    assert!(same_relay(&relays[1][1], &public_url) && relays[1][2] == "read", "{relays:?}");
 
     let handler = find(31990);
     assert_eq!(tag(handler, "d")[0][1], HANDLER_ID);
     assert_eq!(tag(handler, "k")[0][1], "5905");
     assert_eq!(tag(handler, "t")[0][1], "scheduler");
+}
+
+#[test]
+fn names_only_its_own_relay_by_default() {
+    let own = RelayUrl::parse("wss://dvm.example.com").unwrap();
+    let events = announce::build(&Keys::generate(), &own, &Settings::default(), Timestamp::now()).unwrap();
+    let relays = tag(events.iter().find(|e| e.kind == Kind::RelayList).unwrap(), "r");
+    assert_eq!(relays.len(), 1, "{relays:?}");
+    assert!(same_relay(&relays[0][1], own.as_str()));
 }
 
 #[tokio::test]

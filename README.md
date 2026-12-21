@@ -8,7 +8,7 @@ It implements the [Scheduler DVM spec](https://openspecs.uid.ovh/spec/npub1kg4sd
 
 - **Reliable.** An `OK true` means the job is on disk. Jobs survive restarts and crashes, every target relay is retried for up to 2 hours, and a cancelled job is never published, even when the cancellation arrives at the scheduled second.
 - **Private.** The scheduled event stays encrypted (NIP-44) inside the request, at rest too. Requests go to the DVM's own relay instead of public ones, and only their author can read them back, after NIP-42 authentication. Scheduled events can go out through Tor, so target relays do not see the DVM's address.
-- **Works with any client.** The DVM also listens to public relays as a fallback inbox, with negentropy (NIP-77) to catch what a subscription misses. It announces itself with kinds 0, 10002 and 31990 (NIP-89).
+- **Easy to find.** The DVM announces itself with kinds 0, 10002 and 31990 (NIP-89). Its kind 10002 names its own relay, and others if you add some: it listens to them too, with negentropy (NIP-77) to catch what a subscription misses.
 - **Any signed event.** Notes, long-form articles, reactions, gift wraps: the DVM checks the signature, not the author or the kind.
 - **Easy to host.** One static binary or a small distroless image (amd64 and arm64). SQLite and LMDB, no external database. Prometheus metrics and a health check.
 - **Admin included.** A web app you sign in to with NIP-07 or NIP-46. It shows job metadata only, revealing a job's content is an explicit, audited action. Bans, live settings, relay health and an audit log, plus NIP-86 relay management.
@@ -19,7 +19,7 @@ It implements the [Scheduler DVM spec](https://openspecs.uid.ovh/spec/npub1kg4sd
 
 ## Using it from a client
 
-1. **Find the DVM.** Its kind 31990 has `k` = `5905`. Its kind 10002 names its own relay: send your requests there.
+1. **Find the DVM.** Its kind 31990 has `k` = `5905`. Send your requests to the `read` relays of its kind 10002, where its own comes first.
 2. **Schedule.** Encrypt this payload with NIP-44 to the DVM's pubkey, and publish it as the content of a kind 5905 tagged `["p", <dvm pubkey>]` and `["encrypted"]`:
 
    ```json
@@ -60,7 +60,7 @@ cp config.example.toml config.toml   # set public_url, add admins = ["npub1..."]
 ./target/release/scheduler-dvm run
 ```
 
-Out of the box, the DVM listens to and announces itself on `wss://relay.primal.net` and `wss://relay.ditto.pub`. Both lists can be changed from the admin.
+Out of the box, the DVM announces itself on `wss://relay.primal.net` and `wss://relay.ditto.pub`, and takes requests on its own relay only. Both can be changed from the admin. A relay added to the NIP-65 list still takes requests while the DVM is down, but it sees who sends them and when.
 
 ### A DVM for yourself
 

@@ -205,8 +205,18 @@ async fn settings_apply_without_a_restart() {
     let public = LocalRelay::builder().build();
     public.run().await.unwrap();
     let public_url = public.url().await.to_string();
-    let (status, _) = api.put("/api/admin/settings", json!({ "intake_relays": [public_url] })).await;
+    let own = "wss://dvm.example.com";
+    let (status, _) = api.put("/api/admin/settings", json!({ "intake_relays": [own, public_url] })).await;
     assert_eq!(status, 200);
+    let (_, relays) = api.get("/api/admin/relays").await;
+    assert_eq!(relays["intake"].as_array().unwrap().len(), 1, "the DVM does not listen to itself: {relays}");
+    let listed = eventually(WAIT, || async {
+        let mut c = t.client(&Keys::generate()).await;
+        let lists = c.query(json!({ "kinds": [10002], "authors": [t.pubkey()] })).await.unwrap();
+        lists.iter().any(|e| e.tags.iter().filter(|t| t.kind() == "r").count() == 2)
+    })
+    .await;
+    assert!(listed, "kind 10002 not announced again");
     let keys = Keys::generate();
     let mut via_public = Client::connect(&public_url, t.pubkey(), keys.clone()).await;
     let request = job_request(&keys, &t.pubkey(), &payload(&new_job_id(), now() + 3600, &note(&keys, "x"), &[TARGET]));
